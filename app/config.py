@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import logging
 import os
 from dataclasses import dataclass
 from functools import lru_cache
 
 from app.env_file import apply_env_file
+
+log = logging.getLogger(__name__)
 
 VERSION = "0.1.0"
 
@@ -32,6 +35,33 @@ def _env_number(name: str, default, cast):
         return cast(raw.strip())
     except ValueError as exc:
         raise ValueError(f"环境变量 {name} 不是合法数值: {raw!r}") from exc
+
+
+# httpx 0.28 解析 NO_PROXY 时会把 "[::1]" 读成 host 为空、port 为 ":1]"，
+# 于是 **连 httpx.Client() 都构造不出来**（InvalidURL: Invalid port ':1]'），
+# 不是请求失败而是客户端造不出来——四个上游调用点会一起挂。
+# 而 Node/undici 生态正好相反：它认 "[::1]"、不认裸 "::1"，所以不少工具
+# （含 DSH 本身）会把两种写法一起写进 NO_PROXY，两边规则撞车。
+# 这里剔掉带方括号的 IPv6 项：回环绕过能力一点没损失（localhost / 127.0.0.1 /
+# 裸 ::1 都还在），只是去掉 httpx 认不出的那种写法。
+def _sanitize_no_proxy() -> list[str]:
+    """把 NO_PROXY / no_proxy 里带方括号的项剔掉，返回被剔掉的项（用于日志）。
+
+    同时写大小写两个名字：httpx 走 urllib 的 getproxies，它两个都会读。
+    """
+    removed: list[str] = []
+    for name in ("NO_PROXY", "no_proxy"):
+        raw = os.environ.get(name)
+        if raw is None:
+            continue
+        parts = [item.strip() for item in raw.split(",") if item.strip()]
+        kept = [item for item in parts if not item.startswith("[")]
+        dropped = [item for item in parts if item.startswith("[")]
+        if not dropped:
+            continue
+        os.environ[name] = ",".join(kept)
+        removed.extend(item for item in dropped if item not in removed)
+    return removed
 
 
 @dataclass(frozen=True)
@@ -102,6 +132,11 @@ def load_settings() -> Settings:
     # 因此真实环境变量仍然优先，.env 只是"本机便利默认值"。
     # 不在这里抛任何错：文件不存在、格式错、编码不对都只是不加载。
     apply_env_file()
+    # 再修 NO_PROXY：它可能来自 .env、也可能来自宿主进程（Node 生态常写 [::1]）。
+    # 必须赶在**任何 httpx 客户端被构造之前**——构造阶段就会解析它。
+    dropped = _sanitize_no_proxy()
+    if dropped:
+        log.info("已从 NO_PROXY 移除 httpx 无法解析的项 %s", dropped)
     return Settings(
         internal_secret=_env_str("INTERNAL_SECRET", ""),
         llm_base_url=_env_str("LLM_BASE_URL", _DEFAULT_BASE_URL),

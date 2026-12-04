@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import os
 import tempfile
 from pathlib import Path
 
@@ -203,3 +204,52 @@ def test_load_settings_applies_env_file_below_real_environ(monkeypatch, workdir:
     assert settings.llm_model == "from-dotenv"
     # 环境变量已设的键不被 .env 覆盖
     assert settings.session_window == 7
+
+
+def test_no_proxy_bracketed_ipv6_is_removed(monkeypatch, no_dotenv):
+    """NO_PROXY 里的 "[::1]" 必须被剔掉：httpx 会把它读成端口 ":1]" 而崩在构造阶段。
+
+    Node/undici 生态不认裸 ::1，所以不少工具会把两种写法一起写进去——这不是配置
+    写错，是两套解析规则撞车。剔掉方括号那项即可，回环绕过能力一点没损失。
+    """
+    from app.config import load_settings
+
+    monkeypatch.setenv("NO_PROXY", "localhost,127.0.0.1,::1,[::1]")
+    load_settings()
+    kept = [item.strip() for item in os.environ["NO_PROXY"].split(",")]
+    assert "[::1]" not in kept
+    assert "::1" in kept
+    assert "localhost" in kept
+    assert "127.0.0.1" in kept
+
+
+def test_no_proxy_without_brackets_is_untouched(monkeypatch, no_dotenv):
+    """没有方括号项时一个字符都不许改：这条守卫只在真有问题时才动手。"""
+    from app.config import load_settings
+
+    original = "localhost,127.0.0.1,::1"
+    monkeypatch.setenv("NO_PROXY", original)
+    load_settings()
+    assert os.environ["NO_PROXY"] == original
+
+
+def test_no_proxy_fix_makes_httpx_client_constructible(monkeypatch, no_dotenv):
+    """回归钉子：修完之后 httpx.Client 必须能构造出来（此前在构造阶段就抛 InvalidURL）。"""
+    import httpx
+
+    from app.config import load_settings
+
+    monkeypatch.setenv("NO_PROXY", "localhost,::1,[::1]")
+    load_settings()  # 修之前，下面这句会抛 InvalidURL: Invalid port ':1]'
+    client = httpx.Client(timeout=1)
+    client.close()
+
+
+def test_lowercase_no_proxy_is_also_sanitized(monkeypatch, no_dotenv):
+    """undici / urllib 都先读小写名，所以两个 casing 必须一起处理。"""
+    from app.config import load_settings
+
+    monkeypatch.setenv("no_proxy", "localhost,[::1]")
+    load_settings()
+    assert "[::1]" not in os.environ["no_proxy"]
+    assert "localhost" in os.environ["no_proxy"]
