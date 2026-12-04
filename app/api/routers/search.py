@@ -23,6 +23,7 @@ from app.api.deps import (
 )
 from app.api.schemas import SearchData, SearchEnvelope, SearchHit, SearchRequestBody
 from app.errors import UpstreamError
+from app.observability.timing import StageRecorder
 from app.retrieval.bm25 import BM25Index
 from app.retrieval.catalog import CatalogIndex, ProductDoc
 from app.retrieval.vector_cache import VectorCache
@@ -48,6 +49,10 @@ class _Bm25Cache:
             self._index = BM25Index(docs)
             self._source = docs
         return self._index
+
+    def is_current(self, docs: list) -> bool:
+        """本代目录的索引是否已经建好：用来区分"这次搜索"与"顺手重建索引"的耗时。"""
+        return self._index is not None and self._source is docs
 
 
 def get_bm25_cache(request: Request) -> _Bm25Cache:
@@ -89,27 +94,43 @@ async def search(
     cache: _Bm25Cache = Depends(get_bm25_cache),
     vector_cache: VectorCache = Depends(get_vector_cache),
 ) -> SearchEnvelope:
+    timing = StageRecorder(trace_id=body.trace_id or ctx.trace_id, route="/search")
+
     # UpstreamError 由 main.py 的异常处理器转成真实 HTTP 502：
     # 目录拉取失败绝不能降级成空结果——那等于对调用方说假话
-    docs = await catalog.docs()
+    with timing.span("catalog.docs"):
+        docs = await catalog.docs()
     hits: list[SearchHit] = []
     route = "two"
+    build_spawned = False
+    # 索引耗时按"本代是否已就绪"分开记：ready 时 index.get 只是一次对象身份比较（≈0ms），
+    # 不 ready 时它包含 O(文档数) 的建索引。混成一段的话，"目录换代导致的抖动"会被平均掉。
+    index_ready = False
     if docs:
-        index = cache.get(docs)
+        with timing.span("index.wait"):
+            index_ready = cache.is_current(docs)
+        with timing.span("index.get", rebuilt=not index_ready):
+            index = cache.get(docs)
         # 向量索引**永远不在这里同步建**：全量 embed 要 2-3 秒，同步建等于让第一个
         # 用户白等。没建好就先起后台线程，本次请求照常用两路返回稳定结果。
-        vectors = vector_cache.peek(docs)
+        with timing.span("vector.peek", state=vector_cache.state(docs)):
+            vectors = vector_cache.peek(docs)
         if vectors is None:
-            vector_cache.request_build(docs)
+            # 本请求只是"起线程"，不等它跑完：所以这一段量的是线程启动开销（亚毫秒），
+            # 真正的建索引耗时在后台线程里，由 vector_cache 的日志交代，不能记到请求头上
+            with timing.span("vector.request_build"):
+                build_spawned = vector_cache.request_build(docs)
         fused = None
         if vectors is not None:
-            fused = _search_three_way(index, vectors, body, ctx)
+            with timing.span("retrieval.fused_three"):
+                fused = _search_three_way(index, vectors, body, ctx)
             if fused is not None:
                 route = "three"
         if fused is None:
             # 向量路缺席（没建好 / 建失败 / 本次 query 失败）→ 两路。
             # 这不是降级的近似：search_fused 就是接入三路之前线上一直在跑的那条路
-            fused = index.search_fused(body.query, top_k=body.top_k)
+            with timing.span("retrieval.two_way"):
+                fused = index.search_fused(body.query, top_k=body.top_k)
         hits = [
             SearchHit(
                 id=doc.id,
@@ -134,6 +155,20 @@ async def search(
         route,
         vector_cache.state(docs) if docs else "idle",
         vector_cache.is_fake,
+    )
+    # 一行 JSON 收口：trace_id / route / stage / ms 固定，其余字段随路由给上下文。
+    # index_ready=ready 表示本代向量索引已就绪（三路可用），building/degraded 即降级两路。
+    timing.emit(
+        user_id=ctx.user_id,
+        hits=len(hits),
+        indexed=indexed,
+        # route 是检索路径（two=两路 BM25 / three=三路 RRF），只在检索这一层有意义
+        search_route=route,
+        index_rebuilt=not index_ready,
+        vector_state=vector_cache.state(docs) if docs else "idle",
+        # 本请求是否顺手起了向量索引的后台构建（不影响本请求耗时，但解释"下一次为什么变三路"）
+        vector_build_spawned=build_spawned,
+        is_fake=vector_cache.is_fake,
     )
     # query 原样回显：不 trim、不改写
     return SearchEnvelope(
