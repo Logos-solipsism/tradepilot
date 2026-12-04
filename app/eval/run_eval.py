@@ -5,10 +5,17 @@
     python -m app.eval.run_eval --mode fused       # BM25 + 泛化词 RRF 融合
     python -m app.eval.run_eval --mode fused3      # 再加向量路（三路融合）
     python -m app.eval.run_eval --mode fused3 --split holdout
+    python -m app.eval.run_eval --mode fused --depth 50   # 把候选面开深再看一遍
 
 `--mode` 决定用哪条检索路径，`--split` 决定在哪个子集上算指标
 （dev/holdout 由 `dev_holdout_split` 按 sha256 首字符奇偶确定性切分，
 不用随机数，所以任何人任何时候跑都是同一份切分）。
+
+`--depth` 是 RRF 每路交给融合的名次深度，默认 10（与线上一致，bm25 单路忽略）。
+它存在的唯一目的就是**把"候选面开多深"变成一个可以用评估集扫的变量**：
+先看 depth=10 与 depth=50 的 Recall@10 差多少——若两者相同，说明"10 个位置装不下"
+不是瓶颈，加 rerank 也只是给已经召回的候选重新排队；若 Recall 明显上升，
+说明真瓶颈在候选阶段，rerank 才有可能把收益兑现。
 
 输出四段，便于不同用途：
 1. 逐 query 的失败明细（未全召回的 query：期望 id vs 实际 top-3）；
@@ -44,7 +51,7 @@ from app.eval.metrics import (
     ndcg_at_k,
     recall_at_k,
 )
-from app.retrieval.bm25 import BM25Index, RRF_K_DEFAULT
+from app.retrieval.bm25 import BM25Index, RRF_DEPTH_DEFAULT, RRF_K_DEFAULT
 from app.retrieval.embedding import build_embedder
 from app.retrieval.vector import VectorIndex
 
@@ -131,12 +138,18 @@ def evaluate(
     *,
     mode: str = "bm25",
     rrf_k: int = RRF_K_DEFAULT,
+    depth: int = RRF_DEPTH_DEFAULT,
     vectors: VectorIndex | None = None,
 ) -> list[QueryResult]:
     """对每条 query 取 top_k 并算三个指标；纯函数，不打印。
 
     `mode` 只影响取候选的那一步：指标计算、分组、分档全部共用同一套代码，
     这样 bm25 / fused / fused3 三份数字的差异只可能来自检索本身。
+
+    `depth` 是 RRF 每路交给融合的名次深度，默认值与线上一致（RRF_DEPTH_DEFAULT = 10），
+    只在 fused / fused3 下透传下去。**bm25 单路没有 RRF、也就没有名次深度这回事**，
+    该模式下 depth 被忽略而不是报错：它让 --depth 可以和任何 mode 自由组合，
+    而 bm25 那几行数字在任何 depth 下都逐字相同——这本身就是"depth 只影响融合"的旁证。
 
     `vectors` 只在 mode="fused3" 时必须给：**不给就报错，不偷偷退化成两路**——
     悄悄降级会让 fused3 那一行看起来"向量路没用"，而真相是它根本没跑。
@@ -148,9 +161,11 @@ def evaluate(
     results: list[QueryResult] = []
     for item in queries:
         if mode == "fused3":
-            hits = index.search_fused_three(item.query, vectors, top_k=top_k, rrf_k=rrf_k)
+            hits = index.search_fused_three(
+                item.query, vectors, top_k=top_k, rrf_k=rrf_k, depth=depth
+            )
         elif mode == "fused":
-            hits = index.search_fused(item.query, top_k=top_k, rrf_k=rrf_k)
+            hits = index.search_fused(item.query, top_k=top_k, rrf_k=rrf_k, depth=depth)
         else:
             hits = index.search(item.query, top_k=top_k)
         ranked_ids = [doc.id for doc, _ in hits]
@@ -246,12 +261,17 @@ def format_report(
     mode: str = "bm25",
     split: str = "all",
     vector_label: str = "",
+    depth: int = RRF_DEPTH_DEFAULT,
 ) -> list[str]:
     lines: list[str] = []
     mode_label = MODE_LABELS.get(mode, mode)
+    # depth 必须进报告头与回归摘要行：同一 mode 换个 depth 就是另一份数字，
+    # 只写 mode 会把 depth=10 与 depth=50 两行并排贴进 README 时混成"同一跑"。
+    # bm25 单路没有 RRF 名次深度，如实写"不适用"，而不是照抄一个它没用上的数字。
+    depth_label = f"depth={depth}" if mode in ("fused", "fused3") else "depth=n/a"
     lines.append("=" * 78)
     lines.append(
-        f"Tradepilot 离线检索评估 | {mode_label} | top-{top_k} | "
+        f"Tradepilot 离线检索评估 | {mode_label} | top-{top_k} | {depth_label} | "
         f"{n_docs} 条固定商品 / {len(results)} 条 query | split={split}"
     )
     if mode == "fused3":
@@ -312,8 +332,8 @@ def format_report(
         parts.append(
             f"para-semantic R={semantic.recall:.3f} N={semantic.ndcg:.3f} M={semantic.mrr:.3f} n={semantic.count}"
         )
-    # 行首打上 mode/split 标记：两份报告并排贴进 README 时不用靠上下文猜是哪一跑
-    lines.append(f"{mode} | {split} | " + " | ".join(parts))
+    # 行首打上 mode/depth/split 标记：两份报告并排贴进 README 时不用靠上下文猜是哪一跑
+    lines.append(f"{mode} | {depth_label} | {split} | " + " | ".join(parts))
     return lines
 
 
@@ -338,6 +358,16 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
         default="all",
         help="评估子集：all = 全部（默认）；dev/holdout = sha256 首字符奇偶的确定性 50/50 切分",
     )
+    parser.add_argument(
+        "--depth",
+        type=int,
+        default=RRF_DEPTH_DEFAULT,
+        help=(
+            "RRF 每路交给融合的名次深度（默认 10，与线上一致）；"
+            "只对 fused/fused3 有意义，bm25 单路忽略。"
+            "开大 = 候选面更深，但两路都交全量名次会让原文路的长尾文档也拿到票"
+        ),
+    )
     return parser.parse_args(argv)
 
 
@@ -360,7 +390,9 @@ def main(argv: list[str] | None = None) -> int:
     # 只有 fused3 才建向量索引：bm25/fused 的基线数字必须与"向量路存在之前"逐字一致，
     # 连"多建了一个没人用的索引"这种副作用都不要留下
     vectors = build_vector_index(docs) if args.mode == "fused3" else None
-    results = evaluate(index, queries, top_k=TOP_K, mode=args.mode, vectors=vectors)
+    results = evaluate(
+        index, queries, top_k=TOP_K, mode=args.mode, depth=args.depth, vectors=vectors
+    )
     groups = summarise(results)
     bands = summarise_lexical_bands(results, titles)
     vector_label = ""
@@ -376,6 +408,7 @@ def main(argv: list[str] | None = None) -> int:
         mode=args.mode,
         split=args.split,
         vector_label=vector_label,
+        depth=args.depth,
     )
     # 控制台可能是 GBK；统一按 UTF-8 写，避免中文乱码
     sys.stdout.reconfigure(encoding="utf-8")

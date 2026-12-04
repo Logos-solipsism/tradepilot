@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from app.retrieval.bm25 import RRF_DEPTH_DEFAULT, RRF_K_DEFAULT, BM25Index
 from app.retrieval.catalog import ProductDoc
 from app.retrieval.expand import expand_query
@@ -233,3 +235,127 @@ def test_identical_routes_match_plain_search_even_when_backfilling():
     plain = _ids(index.search("跑步鞋", top_k=30))
     assert len(plain) == 30
     assert _ids(index.search_fused("跑步鞋", top_k=30)) == plain
+
+
+# --- 候选深度可配：默认不变 + 开深后前缀不变量 ---------------------------
+
+
+# 改动前的黄金快照：用改动前的实现（每路固定只交前 RRF_DEPTH_DEFAULT 名）
+# 在 fixture 语料上跑出来的 top-10，150 条商品见 app.eval.fixture_catalog。
+# 值直接抄自改动前的输出，**不是**用它自己的函数现算一遍——那样只能证明代码和
+# 自己一致，证明不了默认行为没变。任何一处默认排序被改动，这里都会先红。
+_GOLDEN_TOP10: dict[str, list[int]] = {
+    "充电器": [57, 64, 55, 45, 144, 60, 46, 50, 51, 58],
+    "篮球鞋": [9, 10, 11, 12, 20, 34, 14, 73, 16, 72],
+    "骨传导 运动 耳机": [73, 65, 72, 68, 70, 79, 66, 34, 80, 104],
+    "车载 充电器 双口": [57, 64, 55, 45, 54, 51, 46, 144, 60, 58],
+    "氮化镓 充电器 65W": [45, 55, 57, 58, 64, 60, 144, 50, 127, 46],
+}
+# 同一批快照里的融合分（只抄两条 query 的前三名）：名次顺序恰好不变、但分数
+# 算错了的情况，光比 id 是发现不了的，所以分数也要钉。
+_GOLDEN_SCORES: dict[str, list[float]] = {
+    "篮球鞋": [0.032786885245902, 0.03200204813108, 0.03200204813108],
+    "充电器": [0.032522474881015, 0.03200204813108, 0.031498015873016],
+}
+
+
+def test_default_depth_output_matches_pre_change_golden_snapshot():
+    """不传 depth 时，fused 的 top-10 必须与改动前逐字一致（id + 融合分）。"""
+    from app.eval.fixture_catalog import build_fixture_catalog
+
+    index = BM25Index(build_fixture_catalog())
+    for query, expected_ids in _GOLDEN_TOP10.items():
+        hits = index.search_fused(query, top_k=10)
+        assert [doc.id for doc, _ in hits] == expected_ids, query
+        # 显式传默认值必须与不传逐项相同：默认值只能有一个来源（RRF_DEPTH_DEFAULT）
+        assert hits == index.search_fused(query, top_k=10, depth=RRF_DEPTH_DEFAULT)
+    for query, expected_scores in _GOLDEN_SCORES.items():
+        # 用 approx：快照里的分是抄出来的十进制字面量，不该让 1e-15 的表示差异决定测试成败
+        assert [score for _, score in index.search_fused(query, top_k=10)[:3]] == pytest.approx(
+            expected_scores, abs=1e-12
+        )
+
+
+def test_documented_default_still_ten_even_though_depth_is_configurable():
+    """深度变成参数之后，默认值不许顺带漂移：线上 / 工具的既有排序依赖 10。"""
+    from app.eval.fixture_catalog import build_fixture_catalog
+
+    assert RRF_DEPTH_DEFAULT == 10
+    index = BM25Index(build_fixture_catalog())
+    # 不传 depth 与显式传 10 是同一个调用，而 50 会排出另一套头部（下一条测试钉住的正是这点）
+    assert index.search_fused("篮球鞋", top_k=10) == index.search_fused("篮球鞋", top_k=10, depth=10)
+
+
+def test_deeper_depth_keeps_top5_a_prefix_of_top10():
+    """depth 开大后前缀不变量仍成立：排序只由 depth 决定，不由 top_k 决定。"""
+    from app.eval.fixture_catalog import build_fixture_catalog
+
+    index = BM25Index(build_fixture_catalog())
+    for query in _GOLDEN_TOP10:
+        for depth in (RRF_DEPTH_DEFAULT, 50):
+            five = _ids(index.search_fused(query, top_k=5, depth=depth))
+            ten = _ids(index.search_fused(query, top_k=10, depth=depth))
+            fifty = _ids(index.search_fused(query, top_k=50, depth=depth))
+            assert five == ten[:5], (query, depth)
+            assert ten == fifty[: len(ten)], (query, depth)
+
+
+def test_deeper_depth_changes_the_order_but_not_the_prefix_property():
+    """depth 是排序的**输入**：开深后头部会变（这正是评估要量的东西），但每个 depth 内部自洽。"""
+    from app.eval.fixture_catalog import build_fixture_catalog
+
+    index = BM25Index(build_fixture_catalog())
+    shallow = _ids(index.search_fused("篮球鞋", top_k=10))
+    deep = _ids(index.search_fused("篮球鞋", top_k=10, depth=50))
+    # fixture 上确有此现象：深候选面让第二路的长尾文档也拿到票，尾部顺序被重排
+    assert shallow != deep
+    # 但排第一的原文明中不动：扩展词路只能加票，改不掉原文路的第一名
+    assert shallow[0] == deep[0]
+
+
+def test_depth_and_top_k_are_independent_so_backfill_prefix_holds():
+    """depth 小、top_k 大时仍靠第一路补位；补位顺序与 top_k 无关，前缀照样成立。"""
+    index = _long_fixture(30)
+    for depth in (1, 3, RRF_DEPTH_DEFAULT, 50):
+        five = _ids(index.search_fused("运动鞋", top_k=5, depth=depth))
+        thirty = _ids(index.search_fused("运动鞋", top_k=30, depth=depth))
+        assert five == thirty[:5], depth
+
+
+def test_non_positive_depth_returns_empty_like_top_k_zero():
+    """depth <= 0 与 top_k <= 0 同一口径：空列表，不抛异常。"""
+    index = _long_fixture(5)
+    for depth in (0, -1, -100):
+        assert index.search_fused("运动鞋", top_k=10, depth=depth) == []
+    assert index.search_fused("运动鞋", top_k=0, depth=10) == []
+
+
+def test_depth_larger_than_corpus_is_clamped_not_an_error():
+    """深过库容等于「全量名次」：夹到文档数，结果与 depth=n_docs 逐项相同。"""
+    index = _long_fixture(5)
+    assert index.search_fused("运动鞋", top_k=5, depth=10_000) == index.search_fused(
+        "运动鞋", top_k=5, depth=5
+    )
+
+
+def test_three_way_accepts_depth_on_all_three_routes():
+    """三路的 depth 必须与两路同义：向量路空时退化成两路，depth 的语义不能变。"""
+    from app.retrieval.embedding import HashingEmbedder
+    from app.retrieval.vector import VectorIndex
+
+    docs = [_doc(i, "跑步鞋 款%d" % i) for i in range(1, 31)]
+    index = BM25Index(docs)
+    vectors = VectorIndex(docs, HashingEmbedder(256))
+    for depth in (3, RRF_DEPTH_DEFAULT, 50):
+        two = index.search_fused("跑步鞋", top_k=10, depth=depth)
+        three = index.search_fused_three("跑步鞋", vectors, top_k=10, depth=depth)
+        assert len(three) == len(two)
+        # 向量路给同样的名次集合 → 前两名仍然同序（只加了票，没换人）
+        assert _ids(three)[:2] == _ids(two)[:2]
+        # 不传 depth 与显式传默认值同源
+        assert index.search_fused_three("跑步鞋", vectors, top_k=10) == index.search_fused_three(
+            "跑步鞋", vectors, top_k=10, depth=RRF_DEPTH_DEFAULT
+        )
+    for depth in (0, -1):
+        assert index.search_fused_three("跑步鞋", vectors, top_k=10, depth=depth) == []
+
