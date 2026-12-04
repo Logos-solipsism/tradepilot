@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import logging
 import json
+from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 
 import httpx
@@ -184,6 +185,95 @@ class LlmClient:
             ),
             tool_calls=tool_calls,
         )
+
+    async def complete_stream(
+        self, messages: list[dict], *, tools: list[dict] | None = None
+    ) -> AsyncIterator[str]:
+        """流式调用：逐块吐出增量文本，结束时不再返回汇总对象。
+
+        <p><b>为什么单独开一个方法而不是给 complete() 加 stream 参数</b>：
+        两者的<b>返回值形状不同</b>——complete 返回 LlmResult（含 usage 与 tool_calls），
+        complete_stream 只能吐文本增量，usage 要等上游最后一个 chunk 才完整、tool_calls
+        在流式下需要跨 chunk 拼接。混在一个方法里会让调用方到处判断"这次是哪种形状"。
+        所以分开：**非流式路径一个字都没改**，流式是新增的独立入口。
+
+        <p><b>为什么流式只用在最终回答，不用在 plan 节点</b>：plan 要的是结构化的
+        tool_calls，流式解析 tool_calls 需要累积 JSON 片段、还要处理半截 JSON，
+        收益（首字快）在这个节点上没有意义——它本来就不产出给用户看的文本。
+        所以：**plan / finalize 走 complete()，只有最终答案那条链路走本方法。**
+
+        <p>fake 模式（无 key）依然短路：吐一次占位文案，不发任何网络请求。
+        """
+        if self.is_fake:
+            yield FAKE_ANSWER
+            return
+
+        payload = {
+            "model": self._settings.llm_model,
+            "messages": messages,
+            "temperature": 0.3,
+            "stream": True,
+        }
+        if tools:
+            payload["tools"] = tools
+            payload["tool_choice"] = "auto"
+        headers = {
+            "Authorization": f"Bearer {self._settings.llm_api_key}",
+            "Content-Type": "application/json",
+        }
+        try:
+            async with httpx.AsyncClient(
+                timeout=self._settings.llm_timeout_seconds, transport=self._transport
+            ) as client:
+                async with client.stream(
+                    "POST", self._settings.chat_completions_url, json=payload, headers=headers
+                ) as response:
+                    if response.status_code < 200 or response.status_code >= 300:
+                        # 流式不会自动读 body：先读完再抛，避免连接泄露，
+                        # 且同样只报状态码、不回传上游报文。
+                        await response.aread()
+                        raise UpstreamError(f"上游模型返回 HTTP {response.status_code}")
+                    async for line in response.aiter_lines():
+                        if not line or not line.startswith("data:"):
+                            continue
+                        data = line[len("data:"):].strip()
+                        if data == "[DONE]":
+                            break
+                        try:
+                            chunk = json.loads(data)
+                        except ValueError:
+                            # 单个 chunk 解析失败不中断整条流：丢掉这一块继续。
+                            # 半个 JSON 是上游偶发行为，为它把已经吐出去的内容作废不划算。
+                            continue
+                        delta = self._delta_text(chunk)
+                        if delta:
+                            yield delta
+        except httpx.TimeoutException as exc:
+            raise UpstreamError(
+                f"上游模型流式超时({self._settings.llm_timeout_seconds}s): {type(exc).__name__}"
+            ) from exc
+        except httpx.HTTPError as exc:
+            raise UpstreamError(f"上游模型流式连接失败: {type(exc).__name__}") from exc
+
+    @staticmethod
+    def _delta_text(chunk) -> str:
+        """从流式 chunk 里取出增量文本；结构不符或没有文本时返回空串。
+
+        流式下"取不出来"和"没有文本"是一回事：**都不该中断整条流**。
+        """
+        if not isinstance(chunk, dict):
+            return ""
+        choices = chunk.get("choices")
+        if not isinstance(choices, list) or not choices:
+            return ""
+        first = choices[0]
+        if not isinstance(first, dict):
+            return ""
+        delta = first.get("delta")
+        if not isinstance(delta, dict):
+            return ""
+        content = delta.get("content")
+        return content if isinstance(content, str) else ""
 
     async def aclose(self) -> None:
         """当前实现每次调用自建连接，没有常驻资源需要释放。"""

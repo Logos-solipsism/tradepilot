@@ -23,6 +23,7 @@ limit = N 会报错、limit = N + 1 才通过 —— END 那次判定也算一�
 
 from __future__ import annotations
 
+from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from typing import TypedDict
 
@@ -95,6 +96,76 @@ class _LoopState(TypedDict):
     traces: list[ToolTrace]
     usage: LlmUsage
     answer: str
+
+
+async def stream_final_answer(
+    llm: LlmClient,
+    toolbox: CatalogToolbox,
+    history: list[dict],
+    user_message: str,
+    *,
+    system_prompt: str = SYSTEM_PROMPT,
+    max_rounds: int = MAX_TOOL_ROUNDS,
+    sink: dict | None = None,
+) -> AsyncIterator[str]:
+    """流式版本：工具循环照常跑（非流式），只有最后一段回答逐块吐出来。
+
+    为什么不是整条链路都流式：工具循环的前几轮要的是结构化的 tool_calls，
+    流式解析它需要累积 JSON 片段、还要处理半截 JSON，而这几轮**本来就不产出
+    给用户看的文本**——首字快在这里没有意义。所以：
+
+    - plan / act / finalize 走原来的非流式 complete()（一个字符都没改）；
+    - 只有"模型已经决定不再调工具"的那一次回答，才走 complete_stream()。
+
+    实现上复用与 run_tool_loop 相同的循环形状（同一份 TOOL_SPECS、同一个
+    _assistant_message、同一个 invoke），**没有第二套工具语义**；差别只在于
+    最终那段文本是逐块吐的。
+
+    `sink`：可选的可变字典，跑完后写入 `traces`（工具调用审计）与 `usage`（累计用量）。
+    为什么不直接 return：这是个 async generator，yield 与 return 不能共存传值。
+    为什么需要它：流式路径同样要能埋点与审计——**否则监控上只看得到同步调用**，
+    上线后"流式到底用了多少 token"这个问题会没有答案。
+    """
+    messages: list[dict] = [
+        {"role": "system", "content": system_prompt},
+        *history,
+        {"role": "user", "content": user_message},
+    ]
+    traces: list[ToolTrace] = []
+    usage = LlmUsage()
+    if sink is not None:
+        sink.setdefault("traces", traces)
+        sink.setdefault("usage", usage)
+
+    # fake 模式没有工具循环可言，直接流那一条占位文案
+    if getattr(llm, "is_fake", False):
+        async for chunk in llm.complete_stream(messages):
+            yield chunk
+        return
+
+    rounds = 0
+    while rounds < max_rounds:
+        result = await llm.complete(messages, tools=TOOL_SPECS)
+        usage = _plus(usage, result.usage)
+        if not result.tool_calls:
+            if sink is not None:
+                sink["usage"] = usage
+            # 模型已经给出最终回答：对同一份上下文开流重说一遍。
+            async for chunk in llm.complete_stream(messages):
+                yield chunk
+            return
+        messages.append(_assistant_message(result.content, result.tool_calls))
+        for call in result.tool_calls:
+            text, ok = await toolbox.invoke(call.name, call.arguments)
+            traces.append(ToolTrace(name=call.name, arguments=call.arguments, ok=ok))
+            messages.append({"role": "tool", "tool_call_id": call.id, "content": text})
+        rounds += 1
+
+    if sink is not None:
+        sink["usage"] = usage
+    # 用满轮次仍未收敛：收口只要文字，同样流式吐
+    async for chunk in llm.complete_stream(messages):
+        yield chunk
 
 
 async def run_tool_loop(

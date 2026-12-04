@@ -19,6 +19,8 @@ class ChatRequestBody(BaseModel):
     message: str = Field(min_length=1, max_length=2000)
     session_id: str | None = None
     trace_id: str | None = None
+    # 是否走 SSE 流式返回。默认 false：老调用方（Java 侧逐字解析信封）行为一字不变。
+    stream: bool = False
 
 
 class Usage(BaseModel):

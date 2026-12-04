@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import uuid
 
 from fastapi import APIRouter, Depends
+from fastapi.responses import StreamingResponse
 
-from app.agent.loop import run_tool_loop
+from app.agent.loop import run_tool_loop, stream_final_answer
 from app.api.deps import (
     TicketContext,
     get_llm_client,
@@ -17,6 +19,8 @@ from app.api.deps import (
 )
 from app.api.schemas import ApiEnvelope, ChatData, ChatRequestBody, Usage
 from app.llm.client import LlmClient
+from app.observability.instrument import CountedLlm, CountedToolbox
+from app.observability.timing import StageRecorder, span
 from app.session.base import SessionStore
 from app.tools.catalog_tools import CatalogToolbox
 
@@ -25,32 +29,60 @@ log = logging.getLogger(__name__)
 router = APIRouter(tags=["chat"])
 
 
-@router.post("/chat", response_model=ApiEnvelope)
+# response_model=None：这个接口有两种响应形状（JSON 信封 / SSE 流），
+# 不能钉死成一种，否则 FastAPI 会把 StreamingResponse 也按信封序列化。
+@router.post("/chat", response_model=None)
 async def chat(
     body: ChatRequestBody,
     ctx: TicketContext = Depends(require_ticket),
     store: SessionStore = Depends(get_session_store),
     llm: LlmClient = Depends(get_llm_client),
     toolbox: CatalogToolbox = Depends(get_toolbox),
-) -> ApiEnvelope:
+):
     session_id = body.session_id or str(uuid.uuid4())
     trace_id = body.trace_id or ctx.trace_id
 
-    history = await store.load(ctx.user_id, session_id)
+    # 分段计时只在本函数内建一次，再包给下面两条路径共用。之所以不放进 Depends：
+    # 打点器要带上"这次是 /chat 还是 /search"，而依赖解析时还不知道路由走哪条。
+    timing = StageRecorder(trace_id=trace_id, route="/chat")
+    # 包装而不是改 LlmClient / CatalogToolbox：计时是"这一次请求"的属性，
+    # 不该让两个可复用组件持有请求上下文。包装之后 is_fake / aclose 等契约逐字不变。
+    llm = CountedLlm(llm, timing)
+    toolbox = CountedToolbox(toolbox, timing)
+
+    with timing.span("session.load"):
+        history = await store.load(ctx.user_id, session_id)
+
+    # 流式：只在显式要求时走。默认路径（stream=False）与改动前逐字一致，
+    # Java 侧仍按原来的信封解析，不受任何影响。
+    if body.stream:
+        return StreamingResponse(
+            _sse_stream(
+                store, llm, toolbox, ctx.user_id, session_id, trace_id, history, body.message,
+                timing=timing,
+            ),
+            media_type="text/event-stream",
+            headers={
+                # 关掉反向代理的缓冲，否则"流式"会被攒成一整块再发，白做
+                "Cache-Control": "no-cache",
+                "X-Accel-Buffering": "no",
+            },
+        )
 
     # UpstreamError 由 main.py 的异常处理器转成真实 HTTP 502
     outcome = await run_tool_loop(llm, toolbox, history, body.message)
 
     # 只落用户与最终回答：工具往返不写进会话，否则历史窗口会被工具 JSON 塞满，
     # 后面每一轮都要为这些中间结果重复付 token。
-    await store.append(
-        ctx.user_id,
-        session_id,
-        [
-            {"role": "user", "content": body.message},
-            {"role": "assistant", "content": outcome.answer},
-        ],
-    )
+    with timing.span("session.append"):
+        await store.append(
+            ctx.user_id,
+            session_id,
+            [
+                {"role": "user", "content": body.message},
+                {"role": "assistant", "content": outcome.answer},
+            ],
+        )
     log.info(
         "chat done user_id=%s session_id=%s trace_id=%s history=%d tools=%d rounds=%d",
         ctx.user_id,
@@ -59,6 +91,16 @@ async def chat(
         len(history),
         len(outcome.tool_calls),
         len(outcome.tool_calls) + 1,
+    )
+    # 一行 JSON 收口：trace_id / route / stage / ms 是固定字段，其余随路由给上下文。
+    # 放在 return 之前、序列化之外——量到的是"后端处理完"，不含响应体编码时间。
+    timing.emit(
+        user_id=ctx.user_id,
+        session_id=session_id,
+        stream=False,
+        history=len(history),
+        tool_calls=len(outcome.tool_calls),
+        usage_total=outcome.usage.total,
     )
     return ApiEnvelope(
         code=0,
@@ -77,3 +119,87 @@ async def chat(
             ),
         ),
     )
+
+
+async def _sse_stream(
+    store, llm, toolbox, user_id, session_id, trace_id, history, message, timing=None
+):
+    """把流式回答包成 SSE 事件，并负责落会话。
+
+    帧格式（每条都是 `data: <json>\n\n`）：
+
+    - `{"type":"delta","text":"..."}` —— 增量文本，可能很多条；
+    - `{"type":"done","session_id":"..."}` —— 结束；此时会话已经落盘；
+    - `{"type":"error","message":"..."}` —— 上游失败。
+
+    为什么要自己拼帧而不是直接 yield 原始文本：调用方（Java）要同时知道
+    **文本什么时候结束**和**session_id 是什么**。只吐裸文本，调用方就得靠
+    『连接关闭』来判断结束——断网和正常结束分不开。
+
+    **落会话放在 done 之前**：先落盘再告诉调用方『完了』，否则调用方立刻
+    用这个 session_id 发下一句时，历史可能还没写进去。
+    """
+    collected: list[str] = []
+    # 审计与用量：流式路径也要能埋点，否则监控上只看得到同步调用
+    sink: dict = {}
+    try:
+        async for chunk in stream_final_answer(llm, toolbox, history, message, sink=sink):
+            collected.append(chunk)
+            yield f"data: {json.dumps({'type': 'delta', 'text': chunk}, ensure_ascii=False)}\n\n"
+    except Exception as exc:  # 上游失败：在流里报错，而不是半路断开让调用方去猜
+        log.warning("chat stream failed trace_id=%s cause=%s", trace_id, exc)
+        if timing is not None:
+            # 失败也记账：否则"流式为什么慢"永远只有成功样本可看
+            timing.emit(
+                user_id=user_id,
+                session_id=session_id,
+                stream=True,
+                status="error",
+                error=type(exc).__name__,
+                chunks=len(collected),
+            )
+        payload = {"type": "error", "message": "上游模型暂时不可用"}
+        yield f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+        return
+
+    answer = "".join(collected)
+    if answer:
+        # 与同步路径同一套规则：只落 user + assistant，工具往返不进历史
+        with span(timing, "session.append"):
+            await store.append(
+                user_id,
+                session_id,
+                [
+                    {"role": "user", "content": message},
+                    {"role": "assistant", "content": answer},
+                ],
+            )
+    log.info(
+        "chat stream done user_id=%s session_id=%s trace_id=%s chunks=%d",
+        user_id, session_id, trace_id, len(collected),
+    )
+    usage = sink.get("usage") or Usage()
+    traces = sink.get("traces") or []
+    if timing is not None:
+        # 收口时机与 done 帧一致：此时会话已落盘、用量也已汇总，"这次请求花了多久"才有完整含义
+        timing.emit(
+            user_id=user_id,
+            session_id=session_id,
+            stream=True,
+            status="ok",
+            chunks=len(collected),
+            tool_calls=len(traces),
+            usage_total=usage.total,
+        )
+    # done 帧带上 tool_calls 与 usage：Java 侧据此打点，与同步路径的埋点口径一致。
+    # 不放在 delta 帧里是因为一帧只该有一件事；放在收尾帧最自然——
+    # 调用方要知道的是"这条流的完整账"。
+    done = {
+        "type": "done",
+        "session_id": session_id,
+        "tool_calls": [
+            {"name": x.name, "arguments": x.arguments, "ok": x.ok} for x in traces
+        ],
+        "usage": {"input": usage.input, "output": usage.output, "total": usage.total},
+    }
+    yield f"data: {json.dumps(done, ensure_ascii=False)}\n\n"
