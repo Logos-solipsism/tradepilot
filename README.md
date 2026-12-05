@@ -13,8 +13,13 @@ Java 侧仓库：[Logos-solipsism/trademall](https://github.com/Logos-solipsism/
 - `POST /search`：两路 BM25 + RRF 融合的商品检索（含同义词 / 上下位 / 错别字泛化）
 - `GET /health`：探活，如实报告 llm 真假、会话后端、索引是否就绪
 - 离线 IR 评估集（150 条商品 / 100 条 query）与 pytest 离线单测
+- `POST /chat` 支持 SSE 流式（`stream=true`），默认 `false` 时信封形状逐字不变
+- 上下文压缩（compaction）：历史超过阈值时把将被丢弃的部分用 LLM 压成一段摘要，
+  以 system 文本注入，失败降级为原来的 `trim_window`
+- MCP Server（**仅 stdio**）：`python -m app.mcp.server` 把上面两个只读工具用
+  JSON-RPC 2.0 暴露给 MCP 客户端；schema 由 `TOOL_SPECS` 转换而来，不另写一份
 
-不做（有意）：多智能体 / A2A / 向量库 / MCP / SSE 流式 / 关系库持久化。
+不做（有意）：多智能体 / A2A / 向量库 / MCP 的 HTTP·SSE 传输 / 关系库持久化。
 理由写在对应模块的 docstring 里，不是漏做。
 
 ## 本地启动
@@ -214,6 +219,8 @@ nonce 去重是**单进程内存**实现，多 worker 下不构成跨进程防�
 | LLM_API_KEY | 空 → fake 模式，仅本地开发占位 |
 | LLM_MODEL | Qwen/Qwen2.5-7B-Instruct |
 | LLM_TIMEOUT_SECONDS | 30 |
+| LLM_TEMPERATURE | 0（贪心解码；导购结果要能复盘，越界在构造期报错） |
+| LLM_TOP_P | 1.0（不截断候选集；越界在构造期报错） |
 | SESSION_BACKEND | memory |
 | SESSION_WINDOW | 20 |
 | SESSION_TTL_DAYS | 7 |
@@ -227,7 +234,7 @@ nonce 去重是**单进程内存**实现，多 worker 下不构成跨进程防�
 .venv\Scripts\python.exe -m pytest -q
 ```
 
-**176 passed**，全部离线：LLM 用 `httpx.MockTransport` 注入，商品目录用假 client 注入，
+**395 passed**，全部离线：LLM 用 `httpx.MockTransport` 注入，商品目录用假 client 注入，
 不发真实网络请求，不需要 MySQL / Redis / 大模型 key。
 
 ## 已知边界（如实）
@@ -255,6 +262,19 @@ nonce 去重是**单进程内存**实现，多 worker 下不构成跨进程防�
 - **哈希降级在生产里只会"看起来一切正常"**：没配 `EMBEDDING_API_KEY` 时向量路照跑，
   但它只有字面重叠能力。启动日志会有一行醒目 WARNING（`is_fake=True`），除此之外
   **没有别的线上自检手段**——`/health` 没有暴露 `is_fake`。
+- **上下文压缩的阈值是估出来的，不是测出来的**：`DEFAULT_THRESHOLD=12` /
+  `DEFAULT_KEEP_RECENT=6` 是按"每轮 2 条消息、窗口 20 条"和一次摘要调用的固定开销
+  推出来的，**没有**在真实流量上做过"压缩 vs 不压缩谁更省"的对照实验。阈值必须
+  严格小于 `SESSION_WINDOW`，否则存储层先把历史裁到窗口以内、压缩一次都不会触发。
+  压缩跳过 fake 模式（没有 key 时不伪造摘要），任何失败都降级为 `trim_window`。
+- **MCP Server 只做过 stdio，工具层没被真实上游验证过**：协议帧、schema 同源、错误码
+  都有单测；但它连的是同一个 `CatalogToolbox`，而那个工具箱依赖的
+  `trademall /api/agent/products` 在本机**从未端到端跑通**（见上一条目录索引）。
+  所以这条链路里"协议通"是验证过的，"真实商品数据能流过去"没有。另外**没有任何
+  真实 MCP 客户端**（Claude Desktop 等）接过它，只有自己写的 subprocess 测试跑了三帧。
+- **压缩只在 `/chat` 生效，且发生在应用层**：会话存储里落盘的仍是窗口内的原始历史，
+  摘要不落盘、不跨实例共享——多 worker 部署时每个进程各压各的，同一会话在两次请求
+  之间可能压出不同摘要。
 - **query 向量缓存是进程内的**：多 worker 部署时每个 worker 各有一份 256 条的 LRU，
   命中率按 worker 数打折；跨进程共享（Redis）那还没做。
 - **文档向量和 query 向量共用同一份 256 条 LRU**：目录有 N 条商品时，稳态下留给 query

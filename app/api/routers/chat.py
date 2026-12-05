@@ -10,6 +10,7 @@ from fastapi import APIRouter, Depends
 from fastapi.responses import StreamingResponse
 
 from app.agent.loop import run_tool_loop, stream_final_answer
+from app.agent.prompt import SYSTEM_PROMPT
 from app.agent.sources import extract_sources
 from app.api.deps import (
     TicketContext,
@@ -23,6 +24,7 @@ from app.llm.client import LlmClient
 from app.observability.instrument import CountedLlm, CountedToolbox
 from app.observability.timing import StageRecorder, span
 from app.session.base import SessionStore
+from app.session.compaction import compact, inject_summary, should_compact
 from app.tools.catalog_tools import CatalogToolbox
 
 log = logging.getLogger(__name__)
@@ -54,13 +56,20 @@ async def chat(
     with timing.span("session.load"):
         history = await store.load(ctx.user_id, session_id)
 
+    # 历史够长时先压成"摘要 + 最近几条"，再交给 Agent。
+    # 放在这里而不是存储层，是因为压缩要调模型：落盘那一步必须保持确定、快、可重试
+    # （理由见 app/session/compaction.py 的模块 docstring）。
+    system_prompt, history_for_llm = await _prepare_context(llm, history, timing)
+
     # 流式：只在显式要求时走。默认路径（stream=False）与改动前逐字一致，
     # Java 侧仍按原来的信封解析，不受任何影响。
     if body.stream:
         return StreamingResponse(
             _sse_stream(
-                store, llm, toolbox, ctx.user_id, session_id, trace_id, history, body.message,
+                store, llm, toolbox, ctx.user_id, session_id, trace_id, history_for_llm,
+                body.message,
                 timing=timing,
+                system_prompt=system_prompt,
             ),
             media_type="text/event-stream",
             headers={
@@ -71,7 +80,9 @@ async def chat(
         )
 
     # UpstreamError 由 main.py 的异常处理器转成真实 HTTP 502
-    outcome = await run_tool_loop(llm, toolbox, history, body.message)
+    outcome = await run_tool_loop(
+        llm, toolbox, history_for_llm, body.message, system_prompt=system_prompt
+    )
 
     # 只落用户与最终回答：工具往返不写进会话，否则历史窗口会被工具 JSON 塞满，
     # 后面每一轮都要为这些中间结果重复付 token。
@@ -124,8 +135,27 @@ async def chat(
     )
 
 
+async def _prepare_context(llm, history: list[dict], timing=None) -> tuple[str, list[dict]]:
+    """决定这一轮把哪些历史、配哪份 system prompt 交给 Agent。
+
+    返回 (system_prompt, 历史)。未达阈值时**原样返回**同一份历史对象——
+    没触发压缩的请求与接压缩之前逐字一致，多出来的那层判断不该改变任何行为。
+
+    压缩失败的降级发生在 `compact` 内部：返回 ("", trim_window(...))，
+    于是这里只需要判空，不必再包一层 try。
+    """
+    if not should_compact(history):
+        return SYSTEM_PROMPT, history
+
+    with span(timing, "session.compact"):
+        summary, kept = await compact(history, llm)
+    # 摘要进 system prompt 而不是伪装成一条消息：伪装会污染角色语义（见 compaction 模块说明）
+    return inject_summary(SYSTEM_PROMPT, summary), kept
+
+
 async def _sse_stream(
-    store, llm, toolbox, user_id, session_id, trace_id, history, message, timing=None
+    store, llm, toolbox, user_id, session_id, trace_id, history, message, timing=None,
+    system_prompt: str = SYSTEM_PROMPT,
 ):
     """把流式回答包成 SSE 事件，并负责落会话。
 
@@ -146,7 +176,9 @@ async def _sse_stream(
     # 审计与用量：流式路径也要能埋点，否则监控上只看得到同步调用
     sink: dict = {}
     try:
-        async for chunk in stream_final_answer(llm, toolbox, history, message, sink=sink):
+        async for chunk in stream_final_answer(
+            llm, toolbox, history, message, system_prompt=system_prompt, sink=sink
+        ):
             collected.append(chunk)
             yield f"data: {json.dumps({'type': 'delta', 'text': chunk}, ensure_ascii=False)}\n\n"
     except Exception as exc:  # 上游失败：在流里报错，而不是半路断开让调用方去猜

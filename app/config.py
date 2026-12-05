@@ -73,6 +73,17 @@ class Settings:
     llm_api_key: str = ""
     llm_model: str = _DEFAULT_MODEL
     llm_timeout_seconds: float = 30.0
+    # 采样参数。默认 temperature=0.0（贪心解码）而不是常见示例里的 0.7：
+    # 导购场景的输出是**要能复盘**的——用户拿着"昨天推荐的那双鞋"回来问，
+    # 或者线上出了"推荐错商品"的投诉，都必须能把当时的结果原样重放一遍。
+    # 温度一高，同样的历史 + 同样的问句会给出不同的商品列表与不同的价格口径，
+    # 复盘就退化成"再跑一次看看能不能撞回来"，那等于没有复盘。
+    # top_p 默认 1.0（不截断候选集）：温度已经是 0，裁剪候选集只会让"为什么是这双"
+    # 更难解释——第一顺位被 top_p 砍掉时，模型输出会变得难以归因。
+    # 想放开多样性（比如做多样推荐）再调高这两个值：取值范围在下面 __post_init__ 里校验，
+    # 越界在构造期就炸，绝不透传给上游让它回一个 400 再来猜。
+    llm_temperature: float = 0.0
+    llm_top_p: float = 1.0
     session_backend: str = "memory"
     session_window: int = 20
     session_ttl_days: int = 7
@@ -103,6 +114,12 @@ class Settings:
             raise ValueError("SESSION_TTL_DAYS 必须 >= 1")
         if self.embedding_dimension < 1:
             raise ValueError("EMBEDDING_DIMENSION 必须 >= 1")
+        # 采样参数按上游（OpenAI 兼容协议）的定义校验，越界在这里就炸：
+        # 透传给上游的后果是每次请求都 400，排查时还看不到"是哪个值不合法"
+        if not 0.0 <= self.llm_temperature <= 2.0:
+            raise ValueError(f"LLM_TEMPERATURE 必须在 0~2 之间，收到 {self.llm_temperature!r}")
+        if not 0.0 <= self.llm_top_p <= 1.0:
+            raise ValueError(f"LLM_TOP_P 必须在 0~1 之间，收到 {self.llm_top_p!r}")
 
     @property
     def llm_is_fake(self) -> bool:
@@ -143,6 +160,8 @@ def load_settings() -> Settings:
         llm_api_key=_env_str("LLM_API_KEY", ""),
         llm_model=_env_str("LLM_MODEL", _DEFAULT_MODEL),
         llm_timeout_seconds=_env_number("LLM_TIMEOUT_SECONDS", 30.0, float),
+        llm_temperature=_env_number("LLM_TEMPERATURE", 0.0, float),
+        llm_top_p=_env_number("LLM_TOP_P", 1.0, float),
         session_backend=_env_str("SESSION_BACKEND", "memory").lower(),
         session_window=_env_number("SESSION_WINDOW", 20, int),
         session_ttl_days=_env_number("SESSION_TTL_DAYS", 7, int),

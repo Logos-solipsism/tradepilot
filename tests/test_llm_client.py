@@ -69,7 +69,9 @@ def test_real_mode_parses_content_and_usage():
     assert req.headers["authorization"] == "Bearer sk-test"
     body = json.loads(req.content)
     assert body["model"] == "test-model"
-    assert body["temperature"] == 0.3
+    # 采样参数带上请求体：默认 temperature=0.0（贪心解码，结果可复现）、top_p=1.0
+    assert body["temperature"] == 0.0
+    assert body["top_p"] == 1.0
     assert body["messages"][0]["content"] == "hi"
 
 

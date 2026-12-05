@@ -108,6 +108,20 @@ class LlmClient:
     def is_fake(self) -> bool:
         return self._settings.llm_is_fake
 
+    @property
+    def sampling(self) -> dict:
+        """本次请求会带上的采样参数。
+
+        默认 temperature=0.0 的理由（**可复现**）写在 `Settings` 的字段注释里；
+        这里单独暴露一份是为了让"这一轮到底用了什么温度"可以被日志与测试直接读到，
+        不必去翻构造配置再猜。
+        取值范围已在 Settings.__post_init__ 校验，越界在构造期就抛，不会走到这里。
+        """
+        return {
+            "temperature": self._settings.llm_temperature,
+            "top_p": self._settings.llm_top_p,
+        }
+
     async def complete(
         self, messages: list[dict], *, tools: list[dict] | None = None
     ) -> LlmResult:
@@ -117,7 +131,8 @@ class LlmClient:
         payload = {
             "model": self._settings.llm_model,
             "messages": messages,
-            "temperature": 0.3,
+            "temperature": self._settings.llm_temperature,
+            "top_p": self._settings.llm_top_p,
         }
         # tools 为空时 payload 与加工具前逐字相同：不给上游凭空多出两个字段
         if tools:
@@ -208,10 +223,13 @@ class LlmClient:
             yield FAKE_ANSWER
             return
 
+        # 两条路径带同一对采样参数：一致性按"最终回答"验收，
+        # 流式与非流式给出不同的商品推荐就等于同一个问题有两个答案
         payload = {
             "model": self._settings.llm_model,
             "messages": messages,
-            "temperature": 0.3,
+            "temperature": self._settings.llm_temperature,
+            "top_p": self._settings.llm_top_p,
             "stream": True,
         }
         if tools:

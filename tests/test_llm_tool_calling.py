@@ -75,7 +75,8 @@ def test_payload_has_no_tool_keys_when_tools_omitted():
     asyncio.run(_client(handler).complete([{"role": "user", "content": "hi"}]))
 
     # 加工具前后 payload 必须逐字一致：没要工具就不许凭空多出字段
-    assert set(seen[0]) == {"model", "messages", "temperature"}
+    # （temperature / top_p 是采样参数，不是工具字段，两条路径都该带）
+    assert set(seen[0]) == {"model", "messages", "temperature", "top_p"}
 
 
 def test_empty_tools_list_behaves_like_none():
