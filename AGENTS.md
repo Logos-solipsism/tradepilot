@@ -26,7 +26,7 @@
 .venv\Scripts\python.exe -m app.eval.run_eval   # 检索评估（需要真实 embedding key）
 ```
 
-- **测试数基线 328（24 个测试文件），只许增不许减。** 不要为了跑绿删断言或 `@pytest.mark.skip`。
+- **测试数基线 395（28 个 test_*.py），只许增不许减。** 不要为了跑绿删断言或 `@pytest.mark.skip`。
 - 测试**不联网**：LLM 用 stub（`is_fake` / 自定义 fake client），embedding 在没 key 时走 fake 路径。
 - 改任何代码后都要跑 `pytest -q`。
 
@@ -70,7 +70,7 @@
 
 ## 9. 代码风格
 
-- 包结构：`app.{agent,api,config,eval,llm,observability,retrieval,security,session,tools}`。新模块放进职责一致的包。
+- 包结构：`app.{agent,api,config,eval,llm,mcp,observability,retrieval,security,session,tools}`。新模块放进职责一致的包。
 - **注释用中文，解释「为什么」而不是「做了什么」**；关键取舍要写清被否决的方案及原因。
 - 异步一律 `async`/`await`，不要在协程里调阻塞 IO。
 - 配置全部走 `app/config.py` 的 `Settings`，不要在业务代码里直接读 `os.environ`。

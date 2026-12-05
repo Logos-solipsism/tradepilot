@@ -16,6 +16,9 @@ Java 侧仓库：[Logos-solipsism/trademall](https://github.com/Logos-solipsism/
 - `POST /chat` 支持 SSE 流式（`stream=true`），默认 `false` 时信封形状逐字不变
 - 上下文压缩（compaction）：历史超过阈值时把将被丢弃的部分用 LLM 压成一段摘要，
   以 system 文本注入，失败降级为原来的 `trim_window`
+- 引用溯源（sources）：答案下方列出本次引用到的商品，可点击跳详情。**从工具实际返回里提取，
+  而不是让模型标注**——模型标的 id 可能是编的，`extract_sources(traces)` 的签名里没有 answer
+  参数，物理上拿不到模型输出；因此 sources 与生成侧护栏读的是同一份 `ToolTrace.result`
 - MCP Server（**仅 stdio**）：`python -m app.mcp.server` 把上面两个只读工具用
   JSON-RPC 2.0 暴露给 MCP 客户端；schema 由 `TOOL_SPECS` 转换而来，不另写一份
 
