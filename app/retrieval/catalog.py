@@ -27,7 +27,18 @@ MAX_PAGE_SIZE = 100
 
 @dataclass(frozen=True)
 class ProductDoc:
-    """目录快照的一条商品。字段名逐字对齐上游 /api/agent/products。"""
+    """目录快照的一条商品。字段名逐字对齐上游 /api/agent/products。
+
+    后面四个字段（status / category_id / rating_avg / review_count）是**追加**的，
+    每个都带默认值，且全部排在原来的字段之后。两条理由：
+    1. 上游是只加不改的兼容变更，旧数据的 payload 里根本没有这几个键，
+       没有默认值的话解析旧响应会直接抛 TypeError；
+    2. dataclass 的字段顺序参与构造签名，把新字段插到中间会让所有按位置传参的
+       既有调用点（测试里的 ProductDoc(id, title) 等）静默错位 —— 那是比崩溃更难查的错。
+
+    这几个字段**只用于展示与透传，绝不参与检索与排序**（见 AGENTS.md 第 4 条：
+    评分接进 RRF 会让那组实测指标失效，那是未来的事）。
+    """
 
     id: int
     title: str
@@ -37,6 +48,14 @@ class ProductDoc:
     cover_color: str | None = None
     sku_count: int = 0
     min_price: int | None = None
+    # 上游 status / ratingAvg / reviewCount 一定是整数，categoryId 是 long；
+    # 统一按「缺失或类型不符 → 默认值」归一，与 _as_int 的容错口径一致
+    status: int = 0
+    category_id: int = 0
+    # 评分均值 × 10 的整数（4.7 分 = 47），0 = 暂无评价。整数是本项目的硬约束，
+    # 这里刻意不用 float：一旦上游哪天回了 4.7，_as_int 会把它归成默认值而不是悄悄转成浮点
+    rating_avg: int = 0
+    review_count: int = 0
 
 
 @dataclass(frozen=True)
@@ -176,6 +195,11 @@ class CatalogClient:
                     else None,
                     sku_count=_as_int(item.get("skuCount")),
                     min_price=_as_opt_int(item.get("minPrice")),
+                    # 追加字段：缺失 → 默认值，保证旧版上游（不带这三个键）仍能解析
+                    status=_as_int(item.get("status")),
+                    category_id=_as_int(item.get("categoryId")),
+                    rating_avg=_as_int(item.get("ratingAvg")),
+                    review_count=_as_int(item.get("reviewCount")),
                 )
             )
         return docs

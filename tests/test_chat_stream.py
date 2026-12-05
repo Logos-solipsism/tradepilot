@@ -102,7 +102,9 @@ def test_stream_false_keeps_old_envelope_shape():
     assert r.headers["content-type"].startswith("application/json")
     body = r.json()
     assert body["code"] == 0
-    assert set(body["data"]) == {"answer", "session_id", "tool_calls", "usage"}
+    # sources 是新增字段，但它是**加在末尾**的独立字段：老调用方按字段名读 answer/usage，
+    # 不会被它影响。这条断言钉的是"字段集合"，所以它必须跟着契约一起变。
+    assert set(body["data"]) == {"answer", "session_id", "tool_calls", "usage", "sources"}
 
 
 def test_stream_true_returns_sse_with_delta_and_done():

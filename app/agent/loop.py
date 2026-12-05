@@ -40,11 +40,20 @@ MAX_ROUNDS_ANSWER = "这个问题我暂时没能查清楚，换个说法再问�
 
 @dataclass(frozen=True)
 class ToolTrace:
-    """一次工具调用的审计记录：调了什么、参数原文、是否成功。"""
+    """一次工具调用的审计记录：调了什么、参数原文、是否成功、返回了什么。
+
+    `result` 是工具返回的 JSON 原文（与回灌给模型的那份逐字相同）。加它的理由只有一条：
+    **引用必须从工具返回里提取，不能由模型标注**——模型标注的 id 可能是编的，而
+    生成侧护栏（`app/eval/gen_metrics.py`）判的正是"答案里的 id 有没有越出工具返回"。
+    两者必须读同一份数据，否则会出现"护栏说越界、sources 却列出来"的自相矛盾。
+
+    默认空串是为了向后兼容：老调用方（以及只关心"调了什么"的埋点路径）不传也能用。
+    """
 
     name: str
     arguments: str
     ok: bool
+    result: str = ""
 
 
 @dataclass(frozen=True)
@@ -157,7 +166,11 @@ async def stream_final_answer(
         messages.append(_assistant_message(result.content, result.tool_calls))
         for call in result.tool_calls:
             text, ok = await toolbox.invoke(call.name, call.arguments)
-            traces.append(ToolTrace(name=call.name, arguments=call.arguments, ok=ok))
+            # result 存的是回灌给模型的那份原文：引用提取与生成侧护栏都读它，
+            # 中间不再做任何"顺手整理"，否则两份数据就有了分叉的机会。
+            traces.append(
+                ToolTrace(name=call.name, arguments=call.arguments, ok=ok, result=text)
+            )
             messages.append({"role": "tool", "tool_call_id": call.id, "content": text})
         rounds += 1
 
@@ -213,7 +226,9 @@ async def run_tool_loop(
         for call in state["pending"]:
             text, ok = await toolbox.invoke(call.name, call.arguments)
             # 工具失败也照样进审计：ok=False 是给调用方的证据，不是中断理由
-            traces.append(ToolTrace(name=call.name, arguments=call.arguments, ok=ok))
+            traces.append(
+                ToolTrace(name=call.name, arguments=call.arguments, ok=ok, result=text)
+            )
             messages.append({"role": "tool", "tool_call_id": call.id, "content": text})
         return {
             "messages": messages,

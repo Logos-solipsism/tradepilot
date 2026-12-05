@@ -86,6 +86,64 @@ def test_two_pages_are_followed_until_short_page():
     assert all(c["limit"] == 100 for c in pager.calls)
 
 
+def test_new_fields_parsed_from_upstream():
+    """categoryId / ratingAvg / reviewCount 是新加的透传字段：解析进来，但只用于展示。"""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json=_envelope(
+                [
+                    {
+                        **_product(1),
+                        "categoryId": 303,
+                        "ratingAvg": 47,  # 分×10 的整数：4.7 分
+                        "reviewCount": 9,
+                    }
+                ]
+            ),
+        )
+
+    client = CatalogClient(_settings(), transport=httpx.MockTransport(handler))
+    doc = asyncio.run(client.fetch_all())[0]
+    assert doc.category_id == 303
+    assert doc.rating_avg == 47
+    assert doc.review_count == 9
+    # 整数口径：全程不出现浮点，4.7 分在这里是 47 而不是 4.7
+    assert isinstance(doc.rating_avg, int)
+
+
+def test_old_upstream_payload_without_new_fields_still_parses():
+    """旧版上游（不带三个新键）必须继续能解析：这是「兼容变更」的全部含义。
+
+    _product() 就是改动前上游的字段集 —— 一个多余字段都没有。
+    如果新字段没有默认值，这个用例会抛 TypeError，而那正是升级顺序错位时
+    最先炸的地方（Java 侧还没发版，Python 侧已经部署）。
+    """
+    pager = _Pager(total=1)
+    client = CatalogClient(_settings(), transport=httpx.MockTransport(pager))
+    doc = asyncio.run(client.fetch_all())[0]
+    assert doc.category_id == 0
+    assert doc.rating_avg == 0
+    assert doc.review_count == 0
+
+
+def test_non_integer_rating_is_normalised_to_default_not_float():
+    """上游若回 4.7（浮点）也不会被悄悄收下：归成默认值 0。
+
+    理由是评分在本项目里是「分×10 的整数」（AGENTS.md 第 4 条：全程不出现 double/float）。
+    真收下 4.7 只会让下游某处开始算浮点，而那正是这条约束要防的事。
+    """
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=_envelope([{**_product(1), "ratingAvg": 4.7}]))
+
+    client = CatalogClient(_settings(), transport=httpx.MockTransport(handler))
+    doc = asyncio.run(client.fetch_all())[0]
+    assert doc.rating_avg == 0
+    assert isinstance(doc.rating_avg, int)
+
+
 def test_exact_multiple_stops_on_empty_final_page():
     # 恰好 100 条 = 整页，必须再翻一页拿到空数组才知道结束
     pager = _Pager(total=100)

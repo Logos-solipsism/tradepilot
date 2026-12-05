@@ -6,6 +6,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from app.agent.sources import Source
+
 
 class ChatRequestBody(BaseModel):
     """POST /chat 的请求体。
@@ -34,6 +36,9 @@ class ChatData(BaseModel):
     session_id: str
     tool_calls: list[Any] = Field(default_factory=list)
     usage: Usage = Field(default_factory=Usage)
+    # 答案引用了哪些商品：**从工具返回里提取**，不是模型自报（理由见 app/agent/sources.py）。
+    # 默认空列表保证老调用方（只读 answer 的客户端）行为一字不变。
+    sources: list[Source] = Field(default_factory=list)
 
 
 class ApiEnvelope(BaseModel):

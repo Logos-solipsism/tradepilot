@@ -81,7 +81,16 @@ def test_single_tool_round_then_answer():
     outcome = _run(llm, box)
 
     assert outcome.answer == "129 元的轻量跑步鞋还在售。"
-    assert outcome.tool_calls == [ToolTrace(name="search_products", arguments='{"query":"跑步鞋"}', ok=True)]
+    # result 是工具返回原文：引用提取（app/agent/sources.py）与生成侧护栏都读它，
+    # 所以它必须逐字进审计记录，不能只是个空占位
+    assert outcome.tool_calls == [
+        ToolTrace(
+            name="search_products",
+            arguments='{"query":"跑步鞋"}',
+            ok=True,
+            result='{"count":1,"items":[]}',
+        )
+    ]
     assert box.calls == [("search_products", '{"query":"跑步鞋"}')]
     assert len(llm.calls) == 2
 
@@ -171,7 +180,15 @@ def test_failed_tool_keeps_loop_going():
     outcome = _run(llm, box)
 
     assert outcome.answer == "系统繁忙，请稍后再试。"
-    assert outcome.tool_calls == [ToolTrace(name="search_products", arguments='{"query":"跑步鞋"}', ok=False)]
+    # 失败也要留下返回原文：sources 靠 ok=False 过滤掉它，而不是靠"没存过"
+    assert outcome.tool_calls == [
+        ToolTrace(
+            name="search_products",
+            arguments='{"query":"跑步鞋"}',
+            ok=False,
+            result='{"error":"商品服务暂时不可用，请稍后再试"}',
+        )
+    ]
     assert len(llm.calls) == 2
 
 

@@ -10,6 +10,7 @@ from fastapi import APIRouter, Depends
 from fastapi.responses import StreamingResponse
 
 from app.agent.loop import run_tool_loop, stream_final_answer
+from app.agent.sources import extract_sources
 from app.api.deps import (
     TicketContext,
     get_llm_client,
@@ -117,6 +118,8 @@ async def chat(
                 output=outcome.usage.output,
                 total=outcome.usage.total,
             ),
+            # 引用与生成侧护栏同源：都读 traces 里的工具返回原文，不看答案里写了什么。
+            sources=extract_sources(outcome.tool_calls),
         ),
     )
 
@@ -201,5 +204,8 @@ async def _sse_stream(
             {"name": x.name, "arguments": x.arguments, "ok": x.ok} for x in traces
         ],
         "usage": {"input": usage.input, "output": usage.output, "total": usage.total},
+        # 与同步路径同一个提取函数、同一份 traces：两条路径给的引用必须一模一样，
+        # 否则同一句问题在流式/非流式下会看到不同的来源，用户第一反应是"这系统在乱说"。
+        "sources": [s.model_dump() for s in extract_sources(traces)],
     }
     yield f"data: {json.dumps(done, ensure_ascii=False)}\n\n"
