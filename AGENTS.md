@@ -26,7 +26,7 @@
 .venv\Scripts\python.exe -m app.eval.run_eval   # 检索评估（需要真实 embedding key）
 ```
 
-- **测试数基线 395（28 个 test_*.py），只许增不许减。** 不要为了跑绿删断言或 `@pytest.mark.skip`。
+- **测试数基线 454（30 个 test_*.py），只许增不许减。** 不要为了跑绿删断言或 `@pytest.mark.skip`。
 - 测试**不联网**：LLM 用 stub（`is_fake` / 自定义 fake client），embedding 在没 key 时走 fake 路径。
 - 改任何代码后都要跑 `pytest -q`。
 

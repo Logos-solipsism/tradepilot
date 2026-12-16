@@ -1,51 +1,326 @@
 # tradepilot —— 电商 AI 导购与检索服务
 
-![CI](https://github.com/Logos-solipsism/tradepilot/actions/workflows/ci.yml/badge.svg) ![Python](https://img.shields.io/badge/Python-3.12-3776AB) ![FastAPI](https://img.shields.io/badge/FastAPI-0.162-009688) ![License](https://img.shields.io/badge/license-MIT-green)
+![CI](https://github.com/Logos-solipsism/tradepilot/actions/workflows/ci.yml/badge.svg) ![Python](https://img.shields.io/badge/Python-3.12-3776AB) ![FastAPI](https://img.shields.io/badge/FastAPI-0.162-009688) ![LangGraph](https://img.shields.io/badge/LangGraph-StateGraph-1C3C3C) ![faiss](https://img.shields.io/badge/faiss-IndexFlatIP-00A1E0) ![bge-m3](https://img.shields.io/badge/bge--m3-1024d-FF6F61) ![License](https://img.shields.io/badge/license-MIT-green)
+
+电商 AI 导购与检索服务：FastAPI 承载带工具循环的导购对话、SSE 流式回答与三路 RRF 商品检索，Java 后端只做鉴权、签票、转发与降级。
 
 链路：浏览器 → Java 后端 (Spring Boot, :18090) → **本服务 (FastAPI, :8010)** → 大模型。
 Java 不直接调大模型，所有 LLM 调用都发生在这里。`/chat` 与 `/search` 的调用方永远是
 Java，不是浏览器；两个接口都必须带 Java 签发的内部票据。
 Java 侧仓库：[Logos-solipsism/trademall](https://github.com/Logos-solipsism/trademall)（本服务只被它调用，不直接面向浏览器）。
 
-## 已实现
-- 内部票据校验（Java → Python 的唯一信任凭据，fail-closed）
-- `POST /chat`：带工具循环的导购对话（搜商品 / 查详情），会话落 memory 或 Redis
-- `POST /search`：两路 BM25 + RRF 融合的商品检索（含同义词 / 上下位 / 错别字泛化）
-- `GET /health`：探活，如实报告 llm 真假、会话后端、索引是否就绪
-- 离线 IR 评估集（150 条商品 / 100 条 query）与 pytest 离线单测
-- `POST /chat` 支持 SSE 流式（`stream=true`），默认 `false` 时信封形状逐字不变
-- 上下文压缩（compaction）：历史超过阈值时把将被丢弃的部分用 LLM 压成一段摘要，
-  以 system 文本注入，失败降级为原来的 `trim_window`
-- 引用溯源（sources）：答案下方列出本次引用到的商品，可点击跳详情。**从工具实际返回里提取，
-  而不是让模型标注**——模型标的 id 可能是编的，`extract_sources(traces)` 的签名里没有 answer
-  参数，物理上拿不到模型输出；因此 sources 与生成侧护栏读的是同一份 `ToolTrace.result`
-- MCP Server（**仅 stdio**）：`python -m app.mcp.server` 把上面两个只读工具用
-  JSON-RPC 2.0 暴露给 MCP 客户端；schema 由 `TOOL_SPECS` 转换而来，不另写一份
+[功能亮点](#功能亮点) · [功能总览](#功能总览) · [技术栈](#技术栈) · [架构概览](#架构概览) · [快速开始](#快速开始) · [环境变量](#环境变量) · [项目结构](#项目结构) · [工具](#工具) · [HTTP 契约](#http-契约) · [检索与评估](#检索与评估) · [内部票据格式](#内部票据格式) · [已知边界](#已知边界如实) · [刻意不做](#刻意不做)
 
-不做（有意）：多智能体 / A2A / 向量库 / MCP 的 HTTP·SSE 传输 / 关系库持久化。
-理由写在对应模块的 docstring 里，不是漏做。
+## 功能亮点
 
-## 本地启动
+| 亮点 | 说明 |
+| --- | --- |
+| 有界工具循环 | `app/agent/loop.py` 用 LangGraph `StateGraph` 编排 plan / act / finalize；最多 3 轮工具，一次 `/chat` 最多 1+3=4 次模型调用，用满轮次后 `finalize` 即使又给 `tool_calls` 也忽略。 |
+| 三路 RRF 检索 | `app/retrieval/bm25.py::BM25Index.search_fused_three` 把原文 BM25、泛化词 BM25 与向量余弦按名次同权融合（RRF k=60，深度 10）；向量索引是 `app/retrieval/vector.py` 的 faiss `IndexFlatIP`。 |
+| SSE 流式回答 | `app/api/routers/chat.py::_sse_stream` 在 `stream=true` 时吐 `delta` / `done` / `error` 帧；`done` 在会话落盘之后才发，并带 `session_id`、`tool_calls`、`usage`、`sources`。 |
+| 引用溯源 | `app/agent/sources.py::extract_sources(traces)` 从工具实际返回的 `ToolTrace.result` 提取商品引用，签名里没有 answer 参数，模型编的 id 不会被当成引用。 |
+| 用户域只读工具 | `app/tools/order_tools.py::UserScopedToolbox` 每次请求把票据里的 `user_id` 绑定到工具调用，只能查本人订单 / 售后；四个工具全部只读（见「工具」）。 |
+| 上下文压缩 | `app/session/compaction.py` 在「尚未被摘要覆盖的消息数」超过 12 条时触发，只压游标之后、保留区之前的消息并与旧摘要合并，摘要与覆盖游标随会话持久化；保留最近 6 条，fake 模式跳过，失败保留旧摘要且不推进游标。 |
+| MCP Server | `app/mcp/server.py` 仅 stdio，用 JSON-RPC 2.0 暴露公开商品域两个只读工具；schema 由 `TOOL_SPECS_PUBLIC` 转换，不另写一份。 |
+| 分段观测 | `app/observability/timing.py::StageRecorder` 用单调时钟记录各段耗时，`instrument.py::CountedLlm` / `CountedToolbox` 给 LLM 与工具调用计时；请求收尾只打一行 JSON，零 IO、零锁。 |
+
+## 功能总览
+
+按模块说明已实现能力，每一条都对应仓库里的真实代码；取舍与局限见「已知边界」与「刻意不做」。
+
+### 导购对话与工具循环
+
+`/chat` 走 `app/agent/loop.py`：`system` 提示词 + 历史 + 本轮问题 → 模型。
+模型要求调工具时，执行后把结果以 `role=tool` 回灌，最多 **3 轮**（一次 `/chat` 上界
+1+3=4 次模型调用，成本可算）。用满轮次仍未收敛时，再发一次只收文字的收口请求，
+即使又给 `tool_calls` 也忽略——否则「上限」形同虚设。
+接入用户域之前，原有工具只有两个，都只读（`app/tools/catalog_tools.py`）：
+
+| 工具 | 参数 | 打到的上游 |
+| --- | --- | --- |
+| `search_products` | `query`、`top_k`（默认 8，上限 20） | 本服务的 `search_fused` |
+| `get_product_detail` | `product_id` | Java `GET /api/agent/products/{id}` |
+
+（现已扩为四个：商品域 `search_products` / `get_product_detail` + 用户域 `query_my_orders` / `query_my_after_sales`，完整清单见「工具」。）
+
+工具共四个，全部只读（定义集中在 `app/tools/specs.py`，完整表格见「工具」）：商品域 `search_products` / `get_product_detail`，用户域 `query_my_orders` / `query_my_after_sales`。用户域工具由 `UserScopedToolbox` 在每次请求绑定票据里的 `user_id`（共享底座不存用户态）；上游订单接口是 Java 只读 `/api/agent/trade-orders` 与 `/api/agent/after-sales`，调用带 `X-Agent-Token`，模型传 `user_id` 等未知参数会被严格字段白名单拒绝。
+
+工具失败（上游超时 / 非 2xx / 结构不符）一律返回一条中文 error JSON、`ok=false`，
+对话**继续**：模型看到的是「商品服务暂时不可用」，不是一个 traceback。
+原因只进日志，不进返回给模型的文本。单条工具结果超 2000 字会被截断。
+
+会话只落 `user` + `assistant` 两条，工具往返不进历史（否则每轮上下文线性膨胀）。
+fake 模式（无 `LLM_API_KEY`）单次调用且不传 tools。
+
+编排用 LangGraph `StateGraph`（`app/agent/loop.py`）：三个节点 plan / act / finalize，条件边决定再问一轮还是收口；`recursion_limit` 按最坏路径换算为 `2 * max_rounds + 2`（最坏 `2 * max_rounds + 1` 个超步），单次 `/chat` 的模型调用次数有确定上界。工具失败一律收敛为 `ok=false` 而不中断主流程；**流式只覆盖最终回答**：工具循环走非流式（要结构化 `tool_calls`），只有「模型决定不再调工具」那一次才 `complete_stream`。
+
+**引用溯源（sources）**：答案下方列出本次引用到的商品，可点击跳详情。**从工具实际返回里提取，而不是让模型标注**——模型标的 id 可能是编的，`extract_sources(traces)` 的签名里没有 answer 参数，物理上拿不到模型输出；因此 sources 与生成侧护栏读的是同一份 `ToolTrace.result`。实现只读 `ok=True` 的商品域工具 trace，按 `product_id` 出现顺序去重；被截断或非法的 JSON、错误报文直接跳过，不给错引用。同步 `data.sources` 与流式 `done.sources` 用同一个提取函数。
+
+### 检索与 RRF
+
+`POST /search` 走三路 RRF 融合（`app/retrieval/bm25.py::BM25Index.search_fused_three`）：
+- 第一路：原文 token 的 BM25；
+- 第二路：泛化词（同义词 / 上下位 / 错别字纠正，`app/retrieval/synonyms.py`、`app/retrieval/expand.py`）的同源 BM25；
+- 第三路：向量余弦召回（见下）。
+
+三路同权融合（RRF k=60，名次深度固定 10），`hits[].score` 是融合分（量级 ~0.03），不是相关度百分比、不可跨版本比较；`top_k` 只截断长度、不参与排序，融合池不足 `top_k` 时按第一路完整 BM25 排序补位，补位项融合分记 0.0。完整说明与全部实测数字见「检索与评估」。
+
+### 向量召回
+
+第三路是 faiss `IndexFlatIP`（`app/retrieval/vector.py`）：向量先 L2 归一化，内积即余弦。Embedder 在 `app/retrieval/embedding.py`：有 `EMBEDDING_API_KEY` 走 OpenAI 兼容的 `/embeddings`（默认 `BAAI/bge-m3`，1024 维），没有则走确定性 blake2b 有符号哈希向量降级（`is_fake=True`，只用标准库，不用内置 `hash()`）。两层缓存（文档向量 + query 向量有界 LRU 256 条 / TTL 300 秒）在 `app/retrieval/vector_cache.py`，同一套 docs list 对象身份判据与 BM25 缓存对齐；首次 `/search` 后台线程懒建索引、本次请求先走两路；embedding 失败降级两路并打 WARNING。细节见「检索与评估 · 第三路：向量召回」。
+
+### 会话与上下文压缩
+
+会话后端 `SESSION_BACKEND=memory|redis`（`app/session/`）：只落 `user` + `assistant` 两条，工具往返不进历史；存 `memory` 时进程重启即失忆、多 worker 互相看不见，`redis` 连不上会明确告警并降级内存（`app/session/factory.py`）。窗口 `SESSION_WINDOW=20`、TTL `SESSION_TTL_DAYS=7`。
+
+上下文压缩（compaction，`app/session/compaction.py`）：尚未被摘要覆盖的消息超过阈值时，只把游标之后、保留区之前的新增消息交给 LLM，与旧摘要合并成一份新摘要，以 system 文本注入。默认 `DEFAULT_THRESHOLD=12` / `DEFAULT_KEEP_RECENT=6`，`threshold <= 0` 关闭；压缩跳过 fake 模式（没有 key 时不伪造摘要）。摘要与覆盖游标（`CompactionState(summary, covered)`）随会话存进同一个 store（`<session_key>:compaction`，memory / redis 各自实现，TTL 与会话一致），不写进会话历史列表；失败 / 空摘要 / fake 模式保留旧摘要、不推进游标（详见「已知边界」）。
+
+### 安全票据
+
+内部票据校验（Java → Python 的唯一信任凭据，fail-closed，`app/security/ticket.py`）：`/chat` 与 `/search` 都必须带 Java 签发的 `X-Internal-Ticket`；`INTERNAL_SECRET` 为空时全部 401。请求体 `extra="forbid"`，没有也不允许 `user_id`，用户身份只能来自票据。票据格式见「内部票据格式」。
+
+反向调用 Java `/api/agent/**` 不经过内部票据，改用 `X-Agent-Token`（`AGENT_SERVICE_TOKEN`）；token 为空时 fail-closed，目录拉取直接报错（`/search` 真实 HTTP 502，不返回空列表），工具失败收敛为 `ok=false` 并继续对话。
+
+### MCP
+
+- MCP Server（**仅 stdio**）：`python -m app.mcp.server` 把上面两个只读工具用 JSON-RPC 2.0 暴露给 MCP 客户端；schema 由 `TOOL_SPECS` 转换而来，不另写一份（当前 MCP 默认只取公开组 `TOOL_SPECS_PUBLIC`）。
+
+`app/mcp/server.py` 处理 `initialize` / `tools/list` / `tools/call`，协议版本 `2025-06-18`；`tools/call` 一律转发 `CatalogToolbox.invoke`，不重实现业务语义。日志只进 stderr，stdout 只走协议帧。用户域 `query_my_orders` / `query_my_after_sales` 不暴露：MCP 没有票据上下文，拿不到可信 `userId`（理由见「工具」）。
+
+### 可观测与评估
+
+观测在 `app/observability/`：
+- `timing.py`：`StageRecorder` 用 `perf_counter()` 单调时钟记录分段耗时，`stage()` 只做一次差分 + 往 list append 小 dict，零 IO、零锁；整行 JSON 只在请求收尾打一次（`trace_id` / `route` / `total_ms` / `stages` 固定，其余随路由给上下文）。
+- `instrument.py`：`CountedLlm` / `CountedToolbox` 以包装器方式给 LLM 与工具调用计时，不改被包对象；多轮调用用同名自增编号区分。
+- `/chat`（同步与流式）与 `/search` 都在收尾 `timing.emit(...)` 打一行 JSON；`/health` 额外报告 `search` / `vector` / `vector_state` 状态。
+- 不引入 OpenTelemetry：这里只需要回答「检索、工具、LLM 各占多少毫秒」，`perf_counter()` 零依赖且足够。
+- `GET /health`：探活（免票据），如实报告 `llm` 真假、`sessions` 会话后端、`search` 索引是否就绪，以及 `vector` / `vector_state`（real / fake / off、idle / building / ready / degraded）。
+
+### 评估集
+
+- 离线 IR 评估（`app/eval/run_eval.py`）：150 条固定商品（`app/eval/fixture_catalog.py`）/ 100 条 query（`app/eval/labels.py`，exact 40 / partial 30 / paraphrase 30），指标 Recall@10 / NDCG@10 / MRR@10；支持 `--mode bm25|fused|fused3`、`--split`、`--depth`。评估集自带三道护栏（paraphrase 禁止自证、禁止高字面重合、exact 反向校验），被 `tests/test_eval_labels.py` 钉住；先写期望再跑结果，不许跑完改期望。
+- 生成侧评估（`app/eval/run_gen_eval.py`）：22 条用例（`app/eval/gen_cases.py`，direct 12 / empty 6 / chitchat 4），规则判定三类硬指标——id 越界率、价格越界率、工具使用率，不用 LLM-as-Judge；工具返回集合由 `ToolHarvest` 在工具层拦截收集。
+
+## 技术栈
+
+| 层 | 选型 |
+| --- | --- |
+| 语言与运行时 | Python 3.12 |
+| Web 框架 | FastAPI（`app/main.py`，uvicorn 启动，默认端口 8010） |
+| 数据校验 | Pydantic v2（请求体 `extra="forbid"`，响应信封） |
+| 编排 | LangGraph `StateGraph`（`app/agent/loop.py`，plan / act / finalize 三节点） |
+| 生成模型 | OpenAI 兼容 `/chat/completions`（httpx 直连，默认 `Qwen/Qwen2.5-7B-Instruct`）；无 key 时 fake 模式 |
+| 检索 | 纯标准库 BM25 + 同义词 / 上下位 / 错别字泛化 + RRF（k=60，depth=10） |
+| 向量召回 | faiss `IndexFlatIP`（`app/retrieval/vector.py`）+ numpy；embedding 默认 `BAAI/bge-m3`（1024 维），无 key 时 blake2b 有符号哈希降级 |
+| 会话 | 进程内存或 Redis（`SESSION_BACKEND=memory / redis`） |
+| MCP | 仅 stdio，JSON-RPC 2.0（`app/mcp/server.py`，协议版本 `2025-06-18`） |
+| 观测 | 自研 `perf_counter()` 分段计时（`app/observability/timing.py`）+ LLM / 工具包装器 `instrument.py`，零额外依赖 |
+| 测试 | pytest（`requirements-dev.txt`），全部离线 |
+| 许可 | MIT（`LICENSE`） |
+
+**依赖清单**：`requirements.txt` 为 `fastapi` / `uvicorn` / `pydantic` / `httpx` / `redis` / `numpy` / `faiss-cpu`；`requirements-dev.txt` 在其上追加 `pytest`。
+
+## 架构概览
+
+```text
+浏览器
+   │  只访问 Java 的 /api/**（不直连本服务）
+   ▼
+Java 后端（Spring Boot :18090，application.yml：SERVER_PORT 默认 18090）
+   │
+   ├── /api/ai/**  ── 带 X-Internal-Ticket（HMAC，含 userId）──▶  Python :8010
+   │      /chat、/chat/stream、/search 由 Java 转发；Java 只做鉴权、限流、签票与降级
+   │
+   └── /api/agent/**  ◀── 带 X-Agent-Token ──  Python :8010 反向只读查询
+          GET /products、/products/{id}、/trade-orders、/after-sales（AgentAuthInterceptor 校验）
+
+Python 本服务（FastAPI :8010，app.main:app）──▶ 大模型（LLM_BASE_URL/chat/completions，OpenAI 兼容）
+   ├── POST /chat（X-Internal-Ticket；stream=true → SSE delta / done / error）
+   │      ├── 会话存储：memory 或 Redis（REDIS_URL 默认 redis://127.0.0.1:6379/0）
+   │      ├── 上下文压缩：LLM 摘要注入 system prompt
+   │      └── 工具循环：最多 3 轮工具（商品域 + 用户域，全部只读）
+   ├── POST /search（X-Internal-Ticket）
+   │      ├── 商品目录：从 Java /api/agent/products 分页拉取 + TTL 缓存
+   │      └── 三路 RRF：BM25 + 泛化词 BM25 + faiss 向量（EMBEDDING_BASE_URL）
+   ├── GET /health（免票据）
+   └── MCP stdio：python -m app.mcp.server（公开商品域只读工具）
+```
+
+- **浏览器**：不直接访问本服务；只访问 Java 的 `/api/**`。
+- **Java 后端（:18090）**：`/api/ai/**` 带 `X-Internal-Ticket` 转发到 Python；`application.yml` 中 AI 服务地址默认 `AI_SERVICE_BASE_URL=http://127.0.0.1:8010`。Java 不直接调大模型。
+- **Python 本服务（:8010）**：FastAPI 三个入口 `/chat`、`/search`、`/health`（`app/api/routers/`）。所有 LLM 调用发生在 Python。
+- **大模型**：OpenAI 兼容 `LLM_BASE_URL/chat/completions`，无 `LLM_API_KEY` 时 fake 模式；embedding 走独立的 `EMBEDDING_BASE_URL/embeddings`（默认复用同一 SiliconFlow 地址，但不复用 `LLM_API_KEY`）。
+- **反向调用 Java（X-Agent-Token）**：商品目录、商品详情、本人订单、本人售后都只读查询 Java 的 `/api/agent/**`；`AGENT_SERVICE_TOKEN` 为空时 fail-closed。`/api/agent/**` 不走内部票据。
+- **Redis**：仅在 `SESSION_BACKEND=redis` 时使用，存会话历史（默认 `REDIS_URL=redis://127.0.0.1:6379/0`）；连不上会告警并降级为内存。
+- **商品目录索引**：`CatalogClient` 从 Java `/api/agent/products` 分页拉取（上游分页硬上限 100/页），`CatalogIndex` 按 `CATALOG_CACHE_TTL_SECONDS`（默认 300 秒）缓存为进程内 docs list；BM25 与向量索引都以这份 list 对象身份判换代。
+
+## 快速开始
+
+### 环境要求
+
+| 项目 | 要求 | 说明 |
+| --- | --- | --- |
+| Python | 3.12 | 运行本服务（现有开发环境用 `.venv`） |
+| pip | 可安装 `requirements-dev.txt` | `fastapi` / `uvicorn` / `pydantic` / `httpx` / `redis` / `numpy` / `faiss-cpu` / `pytest` |
+| Java 后端 trademall | 可选，默认 `http://127.0.0.1:18090` | 要真实商品目录 / 订单 / 售后数据时需要；测试与 fake 路径不需要 |
+| Redis | 可选 | 仅 `SESSION_BACKEND=redis` 需要；默认 memory |
+| 大模型 / embedding API Key | 可选 | 不配时分别走 fake 占位与哈希向量降级；跑测试不需要 |
+
+### 本地启动
+
+1. 建虚拟环境并安装依赖（PowerShell）：
+
 ```
 D:\Anaconda3\python.exe -m venv .venv
 .venv\Scripts\python.exe -m pip install -i https://pypi.tuna.tsinghua.edu.cn/simple -r requirements-dev.txt
+```
+
+2. 设置内部票据密钥（必须与 Java 侧 `trademall.ai.internal-secret` / `AGENT_INTERNAL_SECRET` 一致；为空时所有带票据接口 fail-closed 401）：
+
+```
 $env:INTERNAL_SECRET="test-secret"
+```
+
+3. 启动本服务（默认监听 :8010）：
+
+```
 .venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8010
 ```
+
+4. （可选）需要真实商品目录 / 订单 / 售后时，同时启动 Java 后端（默认 :18090），配置 `AGENT_SERVICE_BASE_URL` 与 `AGENT_SERVICE_TOKEN`；需要 Redis 会话时设 `SESSION_BACKEND=redis` 与 `REDIS_URL`。
+
+### 测试
+
+```
+.venv\Scripts\python.exe -m pytest -q
+```
+
+**454 passed**，全部离线：LLM 用 stub（`httpx.MockTransport` 注入 / 自定义 fake client），商品目录用假 client 注入，
+不发真实网络请求，不需要 MySQL / Redis / 外部数据库 / 大模型或 embedding API Key。
+
+## 环境变量
+
+以 `app/config.py` 的 `Settings` 字段与默认值为准（`.env` 只填尚未存在的键，真实环境变量优先；`get_settings()` 带 `lru_cache`，改完需重启）。共 19 个环境变量：
+
+| 变量 | 是否必需 | 默认值 | 说明 |
+| --- | --- | --- | --- |
+| `INTERNAL_SECRET` | 使用 `/chat`、`/search` 时必须 | 空（fail-closed，全部 401） | 与 Java 共享的 HMAC 密钥，校验 `X-Internal-Ticket` |
+| `LLM_BASE_URL` | 否 | `https://api.siliconflow.cn/v1` | OpenAI 兼容生成模型地址 |
+| `LLM_API_KEY` | 否 | 空 → fake 模式，仅本地开发占位 | 为空时不发网络请求，`/health` 报 `llm=fake` |
+| `LLM_MODEL` | 否 | `Qwen/Qwen2.5-7B-Instruct` | 生成模型名 |
+| `LLM_TIMEOUT_SECONDS` | 否 | `30` | 生成模型超时（秒） |
+| `LLM_TEMPERATURE` | 否 | `0`（贪心解码；导购结果要能复盘） | 取值 0~2，越界在 `Settings` 构造期报错 |
+| `LLM_TOP_P` | 否 | `1.0`（不截断候选集） | 取值 0~1，越界在构造期报错 |
+| `SESSION_BACKEND` | 否 | `memory` | `memory` 或 `redis`；其他值构造期报错 |
+| `SESSION_WINDOW` | 否 | `20` | 保留最近消息条数，必须 >= 1 |
+| `SESSION_TTL_DAYS` | 否 | `7` | 会话 TTL（天），必须 >= 1 |
+| `REDIS_URL` | 否 | `redis://127.0.0.1:6379/0` | `SESSION_BACKEND=redis` 时的 Redis 地址 |
+| `AGENT_SERVICE_BASE_URL` | 否 | `http://127.0.0.1:18090` | Java 后端地址（反向只读查询） |
+| `AGENT_SERVICE_TOKEN` | 使用 `/search`、目录 / 订单工具时必须 | 空 → fail-closed（`/search` 直接 502，不返回空列表） | 反向调 Java 的 `X-Agent-Token` |
+| `CATALOG_CACHE_TTL_SECONDS` | 否 | `300` | 商品目录 TTL（秒），到期交出新 docs list 并触发索引换代 |
+| `EMBEDDING_BASE_URL` | 否 | `https://api.siliconflow.cn/v1` | OpenAI 兼容 embedding 地址 |
+| `EMBEDDING_API_KEY` | 否 | 空 → 确定性哈希向量降级 | 为空时不调真实 embedding，`is_fake=True` |
+| `EMBEDDING_MODEL` | 否 | `BAAI/bge-m3` | embedding 模型（1024 维） |
+| `EMBEDDING_DIMENSION` | 否 | `1024` | 向量维度，必须 >= 1；哈希降级也用同一维度 |
+| `EMBEDDING_TIMEOUT_SECONDS` | 否 | `30` | embedding 超时（秒） |
+
+## 项目结构
+
+```text
+tradepilot/
+├── app/
+│   ├── main.py              # create_app()：装配 FastAPI、路由、异常处理器、vector_cache
+│   ├── config.py            # Settings（frozen）+ load_settings() + get_settings()(lru_cache)
+│   ├── errors.py            # AppError / UpstreamError / TicketInvalidError
+│   ├── env_file.py          # .env 加载（只填尚未存在的键）
+│   ├── agent/
+│   │   ├── loop.py          # run_tool_loop / stream_final_answer（LangGraph StateGraph）
+│   │   ├── prompt.py        # SYSTEM_PROMPT
+│   │   └── sources.py       # extract_sources(traces)：从工具返回提取引用
+│   ├── api/
+│   │   ├── deps.py          # require_ticket、UserScopedToolbox 装配、共享组件依赖
+│   │   ├── schemas.py       # 请求体（extra="forbid"）与响应信封
+│   │   └── routers/
+│   │       ├── chat.py      # POST /chat（JSON 信封 + SSE 流式）
+│   │       ├── search.py    # POST /search（三路 RRF + 两路降级）
+│   │       └── health.py    # GET /health
+│   ├── eval/
+│   │   ├── fixture_catalog.py  # 150 条固定评估商品
+│   │   ├── labels.py        # 100 条评估 query 及分组
+│   │   ├── metrics.py       # Recall / NDCG / MRR / 字面覆盖率
+│   │   ├── run_eval.py      # python -m app.eval.run_eval --mode bm25|fused|fused3
+│   │   ├── gen_cases.py     # 22 条生成侧用例（direct 12 / empty 6 / chitchat 4）
+│   │   ├── gen_metrics.py   # id 越界率 / 价格越界率 / 工具使用率判据
+│   │   └── run_gen_eval.py  # python -m app.eval.run_gen_eval
+│   ├── llm/
+│   │   └── client.py        # OpenAI 兼容 /chat/completions，complete + complete_stream，fake 模式
+│   ├── mcp/
+│   │   ├── server.py        # stdio JSON-RPC 2.0：initialize / tools/list / tools/call
+│   │   ├── protocol.py      # JSON-RPC 错误码与帧工具
+│   │   └── schema.py        # TOOL_SPECS → MCP tool schema
+│   ├── observability/
+│   │   ├── timing.py        # StageRecorder：perf_counter 分段计时，收尾一行 JSON
+│   │   └── instrument.py    # CountedLlm / CountedToolbox 包装器
+│   ├── retrieval/
+│   │   ├── catalog.py       # CatalogClient（Java /api/agent/products）+ CatalogIndex（TTL）
+│   │   ├── bm25.py          # BM25Index.search / search_fused / search_fused_three（RRF）
+│   │   ├── tokenize.py      # 分词
+│   │   ├── synonyms.py      # 同义词 / 上下位 / 错别字词表
+│   │   ├── expand.py        # 查询泛化
+│   │   ├── vector.py        # faiss IndexFlatIP 向量索引
+│   │   ├── embedding.py     # Embedder：真实 /embeddings + 哈希降级
+│   │   └── vector_cache.py  # VectorCache：文档向量 + query 向量 LRU(256, TTL 300s)
+│   ├── security/
+│   │   └── ticket.py        # HMAC 内部票据签发校验 + 单进程 nonce 去重
+│   ├── session/
+│   │   ├── base.py          # SessionStore 协议、trim_window、session_key
+│   │   ├── memory.py        # MemorySessionStore
+│   │   ├── redis_store.py   # RedisSessionStore
+│   │   ├── factory.py       # memory|redis 工厂；Redis 连不上降级内存
+│   │   └── compaction.py    # 上下文压缩：should_compact / compact_incremental / inject_summary
+│   └── tools/
+│       ├── specs.py         # TOOL_SPECS_PUBLIC / TOOL_SPECS_USER / 参数限制
+│       ├── catalog_tools.py # CatalogToolbox：search_products / get_product_detail
+│       ├── order_tools.py   # UserScopedToolbox：query_my_orders / query_my_after_sales
+│       └── order_client.py  # AgentOrderClient：Java /api/agent/trade-orders、/after-sales
+├── tests/                   # pytest 离线单测
+├── requirements.txt         # 运行依赖
+├── requirements-dev.txt     # -r requirements.txt + pytest
+├── pytest.ini
+├── .env.example
+├── AGENTS.md
+└── README.md
+```
+
+## 工具
+
+四个工具都是只读（定义在 `app/tools/specs.py`，/chat 给模型看 `TOOL_SPECS = TOOL_SPECS_PUBLIC + TOOL_SPECS_USER`）：
+
+| name | 域（公开-商品域 / 用户域仅 /chat） | 参数 | 只读 |
+| --- | --- | --- | --- |
+| `search_products` | 公开-商品域 | `query`（1~200 字，必填）、`top_k`（1~20，默认 8） | 是 |
+| `get_product_detail` | 公开-商品域 | `product_id`（正整数，必填，须来自搜索结果） | 是 |
+| `query_my_orders` | 用户域仅 /chat | `order_no`（可选，非空字符串，精确匹配；不传列出本人最近若干单） | 是 |
+| `query_my_after_sales` | 用户域仅 /chat | `order_no`（可选）、`status`（可选：`APPLIED` / `APPROVED` / `REJECTED` / `REFUNDED`） | 是 |
+
+- 用户域工具（`query_my_orders`、`query_my_after_sales`）**不在 MCP 暴露**：MCP 进程没有票据上下文，拿不到可信 `userId`，暴露出去要么串用户要么只能编造身份；所以 MCP 只用 `TOOL_SPECS_PUBLIC`。它们只在 `/chat` 生效，由每次请求新建的 `UserScopedToolbox` 绑定票据里的 `user_id`，模型参数里出现 `user_id` 等未知字段会被拒绝。
+- `search_products` 在工具层调用 `BM25Index.search_fused`（两路 BM25 融合），不是线上 `/search` 的三路；结果回灌给模型的单条文本上限 2000 字，超出追加 `...(已截断)`。
+- 工具失败（上游超时 / 非 2xx / 结构不符 / 参数非法）一律收敛成中文 error JSON、`ok=false`，不向上抛异常；模型拿到可归类摘要，原因只进日志。
+- 用户域工具调用 Java `/api/agent/trade-orders` 与 `/api/agent/after-sales`（带 `X-Agent-Token`），字段对齐 Java 的 Agent VO；只能查本人记录，不能支付、取消或修改。
 
 ## HTTP 契约
 
 ### POST /chat
 头：`X-Internal-Ticket`（必需）、`X-Trace-Id`（可选）
-体（额外字段一律 422）：`{"message": "...", "session_id": null, "trace_id": null}`
+体（额外字段一律 422）：`{"message": "...", "session_id": null, "trace_id": null}`；`stream` 也可传（bool，默认 `false`）
 **请求体里没有 user_id**，用户身份只能来自票据。
 
 成功 200：
 ```json
-{"code":0,"message":"ok","data":{"answer":"...","session_id":"<uuid4>","tool_calls":[{"name":"search_products","arguments":"{\"query\":\"跑步鞋\"}","ok":true}],"usage":{"input":12,"output":34,"total":46}}}
+{"code":0,"message":"ok","data":{"answer":"...","session_id":"<uuid4>","tool_calls":[{"name":"search_products","arguments":"{\"query\":\"跑步鞋\"}","ok":true}],"usage":{"input":12,"output":34,"total":46},"sources":[{"product_id":45,"title":"...","tool":"search_products"}]}}
 ```
 
-`tool_calls` 是本次回答实际发生的工具调用审计（`ok=false` 表示工具失败但对话继续）。
+`tool_calls` 是本次回答实际发生的工具调用审计（`ok=false` 表示工具失败但对话继续）。 `data.sources` 是本次引用到的商品，从工具实际返回提取，字段为 `product_id` / `title` / `tool`（见 `app/agent/sources.py`）。
 
 票据问题 → 真实 **401** `{"code":401,"message":"internal ticket 无效或已过期","data":null}`
 上游模型问题 → 真实 **502** `{"code":502,"message":"上游模型暂时不可用","data":null}`
@@ -55,35 +330,27 @@ $env:INTERNAL_SECRET="test-secret"
 体（额外字段一律 422）：`{"query": "...", "top_k": 10, "trace_id": null}`
 `top_k` 取值 1–50，默认 10；`query` 原样回显，不 trim、不改写。
 
-`hits[].score` 是**两路 RRF 融合分**（量级 ~0.03），只用于排序与展示：
+`hits[].score` 是**三路 RRF 融合分**（量级 ~0.03；接入向量路之前为两路），只用于排序与展示：
 它不是相关度百分比，也**不可跨版本比较**。`score == 0.0` 表示该条只是为凑满
 `top_k` 补位的尾部结果，不是异常。详见下一节。
 
 ### GET /health（免票据）
-`{"ok":true,"llm":"real|fake","version":"0.1.0","sessions":"memory|redis"}`
+`{"ok":true,"llm":"real|fake","version":"0.1.0","sessions":"memory|redis","search":"ready|empty","vector":"real|fake|off","vector_state":"idle|building|ready|degraded"}`
 
-## 导购 Agent 的工具循环
+### POST /chat 的 SSE 流（`stream=true`）
 
-`/chat` 走 `app/agent/loop.py`：`system` 提示词 + 历史 + 本轮问题 → 模型。
-模型要求调工具时，执行后把结果以 `role=tool` 回灌，最多 **3 轮**（一次 `/chat` 上界
-1+3=4 次模型调用，成本可算）。用满轮次仍未收敛时，再发一次只收文字的收口请求，
-即使又给 `tool_calls` 也忽略——否则「上限」形同虚设。
+- 请求体多一个 `stream: true`（默认 `false` 时上面 JSON 信封形状不变）；响应 `text/event-stream`，头部 `Cache-Control: no-cache`、`X-Accel-Buffering: no`。
+- 每帧形如 `data: <JSON>`，帧与帧之间以空行分隔（即 `data: <json>\n\n`），三种 `type`：
 
-工具只有两个，都只读（`app/tools/catalog_tools.py`）：
+  - `{"type":"delta","text":"..."}` —— 增量文本，可能多帧；
+  - `{"type":"done","session_id":"...","tool_calls":[...],"usage":{...},"sources":[...]}` —— 收尾；**会话已落盘之后才吐**，是「回答完整 + 已保存」的唯一信号；
+  - `{"type":"error","message":"上游模型暂时不可用"}` —— 流中途上游失败，发完即结束（不再发 done）。
+- 工具循环（plan / act）走非流式，只有「模型决定不再调工具」后的最终回答才 `complete_stream`。
+- `done` 里的 `tool_calls`（name / arguments / ok）、`usage`（input / output / total）、`sources` 与同步信封同源；`sources` 由 `extract_sources(traces)` 从工具实际返回提取，流式与非流式两条路径用同一个函数。
 
-| 工具 | 参数 | 打到的上游 |
-| --- | --- | --- |
-| `search_products` | `query`、`top_k`（默认 8，上限 20） | 本服务的 `search_fused` |
-| `get_product_detail` | `product_id` | Java `GET /api/agent/products/{id}` |
+## 检索与评估
 
-工具失败（上游超时 / 非 2xx / 结构不符）一律返回一条中文 error JSON、`ok=false`，
-对话**继续**：模型看到的是「商品服务暂时不可用」，不是一个 traceback。
-原因只进日志，不进返回给模型的文本。单条工具结果超 2000 字会被截断。
-
-会话只落 `user` + `assistant` 两条，工具往返不进历史（否则每轮上下文线性膨胀）。
-fake 模式（无 `LLM_API_KEY`）单次调用且不传 tools。
-
-## 检索（三路 RRF：原文 BM25 + 泛化词 BM25 + 向量召回）
+### 三路 RRF：原文 BM25 + 泛化词 BM25 + 向量召回
 
 **`POST /search` 现在走三路** `BM25Index.search_fused_three`（此前只有两路
 `search_fused`；三路此前只接在离线评估 `--mode fused3` 上）。
@@ -214,32 +481,6 @@ lifespan 只做"造缓存对象 + 打降级 WARNING"，不碰网络。
 ts 为 Unix 秒，容差 ±300s；`INTERNAL_SECRET` 为空时 fail-closed（全部 401）；
 nonce 去重是**单进程内存**实现，多 worker 下不构成跨进程防重放。
 
-## 配置（环境变量）
-| 变量 | 默认 |
-| --- | --- |
-| INTERNAL_SECRET | 空（fail-closed） |
-| LLM_BASE_URL | https://api.siliconflow.cn/v1 |
-| LLM_API_KEY | 空 → fake 模式，仅本地开发占位 |
-| LLM_MODEL | Qwen/Qwen2.5-7B-Instruct |
-| LLM_TIMEOUT_SECONDS | 30 |
-| LLM_TEMPERATURE | 0（贪心解码；导购结果要能复盘，越界在构造期报错） |
-| LLM_TOP_P | 1.0（不截断候选集；越界在构造期报错） |
-| SESSION_BACKEND | memory |
-| SESSION_WINDOW | 20 |
-| SESSION_TTL_DAYS | 7 |
-| REDIS_URL | redis://127.0.0.1:6379/0 |
-| AGENT_SERVICE_BASE_URL | http://127.0.0.1:18090 |
-| AGENT_SERVICE_TOKEN | 空 → /search 直接 502（fail-closed，不返回空列表） |
-| CATALOG_CACHE_TTL_SECONDS | 300 |
-
-## 测试
-```
-.venv\Scripts\python.exe -m pytest -q
-```
-
-**395 passed**，全部离线：LLM 用 `httpx.MockTransport` 注入，商品目录用假 client 注入，
-不发真实网络请求，不需要 MySQL / Redis / 大模型 key。
-
 ## 已知边界（如实）
 
 - **生成模型**（`/chat` 的 `LLM_API_KEY`）仍只在 fake 模式下跑过；带工具的**真实**
@@ -269,15 +510,17 @@ nonce 去重是**单进程内存**实现，多 worker 下不构成跨进程防�
   `DEFAULT_KEEP_RECENT=6` 是按"每轮 2 条消息、窗口 20 条"和一次摘要调用的固定开销
   推出来的，**没有**在真实流量上做过"压缩 vs 不压缩谁更省"的对照实验。阈值必须
   严格小于 `SESSION_WINDOW`，否则存储层先把历史裁到窗口以内、压缩一次都不会触发。
-  压缩跳过 fake 模式（没有 key 时不伪造摘要），任何失败都降级为 `trim_window`。
+  压缩跳过 fake 模式（没有 key 时不伪造摘要）；压缩失败或返回空摘要时保留旧摘要与旧游标，本轮仍按 `trim_window` 截最近 6 条交给模型。
 - **MCP Server 只做过 stdio，工具层没被真实上游验证过**：协议帧、schema 同源、错误码
   都有单测；但它连的是同一个 `CatalogToolbox`，而那个工具箱依赖的
   `trademall /api/agent/products` 在本机**从未端到端跑通**（见上一条目录索引）。
   所以这条链路里"协议通"是验证过的，"真实商品数据能流过去"没有。另外**没有任何
   真实 MCP 客户端**（Claude Desktop 等）接过它，只有自己写的 subprocess 测试跑了三帧。
 - **压缩只在 `/chat` 生效，且发生在应用层**：会话存储里落盘的仍是窗口内的原始历史，
-  摘要不落盘、不跨实例共享——多 worker 部署时每个进程各压各的，同一会话在两次请求
-  之间可能压出不同摘要。
+  摘要与覆盖游标另起一个 key 存在同一个 store（`<session_key>:compaction`）。
+  Redis 后端下摘要随会话跨 worker 共享；memory 后端仍是进程内各存各的。
+  压缩没有跨进程互斥：同一会话的两个请求同时越线时会各压一次，后写的 state 覆盖
+  先写的（覆盖游标取自各自读到的历史长度）。
 - **query 向量缓存是进程内的**：多 worker 部署时每个 worker 各有一份 256 条的 LRU，
   命中率按 worker 数打折；跨进程共享（Redis）那还没做。
 - **文档向量和 query 向量共用同一份 256 条 LRU**：目录有 N 条商品时，稳态下留给 query
@@ -289,3 +532,12 @@ nonce 去重是**单进程内存**实现，多 worker 下不构成跨进程防�
   "每 5 分钟重新 embed 一次全量商品"变成常态。
 - `.env` 加载是**进程启动时一次性**的（`get_settings()` 带 lru_cache），
   改完 `.env` 必须重启进程才生效；优先级为 真实环境变量 > `.env` > 默认值。
+
+## 刻意不做
+
+以下取舍与 `AGENTS.md` 第 2 节一致，理由写在对应模块的 docstring 里，不是漏做：
+
+- **不引 chromadb**：它在本机（Windows + 它的 Rust binding）任何路径都起不来（`unable to open database file`），而这里只需要「归一化 + 内积 top-k」（`app/retrieval/vector.py` 的 faiss `IndexFlatIP`；`requirements.txt` 注释同源）。
+- **不用 OpenAI 官方 SDK**：`httpx` 直接打 HTTP，少一层版本耦合，也让 `complete_stream` 的 SSE 解析自己可控（`app/llm/client.py`）。
+- **不用 LangChain 的 Memory / Retriever 封装**：`LangGraph` 只用 `StateGraph`，检索与记忆都是自己写的，便于解释每一行为什么这么写。
+- 不做（有意）：多智能体 / A2A / 向量库 / MCP 的 HTTP·SSE 传输 / 关系库持久化。理由写在对应模块的 docstring 里，不是漏做。
