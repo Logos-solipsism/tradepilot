@@ -203,6 +203,26 @@ class _TwoStepLlm:
     async def complete_stream(self, messages, *, tools=None):
         yield self.answer
 
+    async def stream_round(self, messages, *, tools=None):
+        from app.llm.client import LlmResult, LlmStreamChunk, LlmUsage, ToolCall
+
+        self.calls.append(messages)
+        if len(self.calls) == 1:
+            yield LlmStreamChunk(
+                result=LlmResult(
+                    content="",
+                    usage=LlmUsage(input=10, output=2, total=12),
+                    tool_calls=[
+                        ToolCall(id="call-1", name=self.call_name, arguments=self.call_arguments)
+                    ],
+                )
+            )
+            return
+        yield LlmStreamChunk(text=self.answer)
+        yield LlmStreamChunk(
+            result=LlmResult(content=self.answer, usage=LlmUsage(input=20, output=5, total=25))
+        )
+
     async def aclose(self) -> None:
         return None
 

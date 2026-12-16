@@ -30,7 +30,7 @@ from typing import TypedDict
 from langgraph.graph import END, StateGraph
 
 from app.agent.prompt import SYSTEM_PROMPT
-from app.llm.client import LlmClient, LlmUsage, ToolCall
+from app.llm.client import LlmClient, LlmResult, LlmUsage, ToolCall
 from app.tools.catalog_tools import TOOL_SPECS, CatalogToolbox
 
 MAX_TOOL_ROUNDS = 3
@@ -117,23 +117,26 @@ async def stream_final_answer(
     max_rounds: int = MAX_TOOL_ROUNDS,
     sink: dict | None = None,
 ) -> AsyncIterator[str]:
-    """流式版本：工具循环照常跑（非流式），只有最后一段回答逐块吐出来。
+    """流式版本：**每一轮**（含带工具的轮）都走一次流式模型调用。
 
-    为什么不是整条链路都流式：工具循环的前几轮要的是结构化的 tool_calls，
-    流式解析它需要累积 JSON 片段、还要处理半截 JSON，而这几轮**本来就不产出
-    给用户看的文本**——首字快在这里没有意义。所以：
+    为什么不再"非流式拿最终回答、再开流重说一遍"：那会让直答请求打两次模型，
+    输出 token ×2、首字延迟 ≈ 一次完整生成 + 一次流式生成。现在每轮只调一次
+    `llm.stream_round(messages, tools=TOOL_SPECS)`：
 
-    - plan / act / finalize 走原来的非流式 complete()（一个字符都没改）；
-    - 只有"模型已经决定不再调工具"的那一次回答，才走 complete_stream()。
+    - 文本 delta 立即 yield 给调用方；
+    - 一轮结束时拿完整 LlmResult（含 usage 与按 index 拼好的 tool_calls）；
+    - 有 tool_calls 就执行工具、把 assistant 轮与 tool 消息回灌后继续下一轮；
+    - 没有 tool_calls 就结束。用满 max_rounds 后再来的一轮（finalize）只取文本，
+      即使模型又给 tool_calls 也忽略，所以模型调用上界仍是 1 + max_rounds。
 
-    实现上复用与 run_tool_loop 相同的循环形状（同一份 TOOL_SPECS、同一个
-    _assistant_message、同一个 invoke），**没有第二套工具语义**；差别只在于
-    最终那段文本是逐块吐的。
+    某一轮同时吐了文本和 tool_calls 时：已吐出的文本作为 preamble 保留（不撤回），
+    该轮累积的 content 原样写回 assistant 消息再跟 tool 消息；下一轮模型能看到
+    "自己说过什么、查到了什么"。同一段最终回答不会被生成两次。
 
-    `sink`：可选的可变字典，跑完后写入 `traces`（工具调用审计）与 `usage`（累计用量）。
-    为什么不直接 return：这是个 async generator，yield 与 return 不能共存传值。
-    为什么需要它：流式路径同样要能埋点与审计——**否则监控上只看得到同步调用**，
-    上线后"流式到底用了多少 token"这个问题会没有答案。
+    fake 模式没有工具循环可言，仍直接流那一条占位文案。
+
+    `sink`：可选的可变字典，跑完后写入 `traces`（工具调用审计）与 `usage`
+    （每一轮 LlmUsage 的累计，含最终流式那一段）。
     """
     messages: list[dict] = [
         {"role": "system", "content": system_prompt},
@@ -153,32 +156,48 @@ async def stream_final_answer(
         return
 
     rounds = 0
-    while rounds < max_rounds:
-        result = await llm.complete(messages, tools=TOOL_SPECS)
+    while True:
+        finalize = rounds >= max_rounds
+        round_text: list[str] = []
+        result = None
+        async for event in llm.stream_round(messages, tools=TOOL_SPECS):
+            if event.text:
+                round_text.append(event.text)
+                yield event.text
+            if event.result is not None:
+                result = event.result
+        if result is None:
+            result = LlmResult(content="".join(round_text))
         usage = _plus(usage, result.usage)
-        if not result.tool_calls:
-            if sink is not None:
-                sink["usage"] = usage
-            # 模型已经给出最终回答：对同一份上下文开流重说一遍。
-            async for chunk in llm.complete_stream(messages):
-                yield chunk
+        if sink is not None:
+            sink["usage"] = usage
+
+        content = "".join(round_text)
+        if not content and result.content:
+            # 适配器只给汇总、没吐 delta 的情况：内容仍要下发，且只下发一次。
+            content = result.content
+            yield content
+
+        # 收口轮（用满 max_rounds 之后的那次）即使模型又给 tool_calls 也忽略，
+        # 否则"轮次上限"形同虚设。与 run_tool_loop 的 finalize 同一语义。
+        tool_calls = [] if finalize else list(result.tool_calls or [])
+        if not tool_calls:
+            if finalize and not content:
+                yield MAX_ROUNDS_ANSWER
             return
-        messages.append(_assistant_message(result.content, result.tool_calls))
-        for call in result.tool_calls:
+
+        # 同时有文本与 tool_calls：文本已作为 preamble 吐给用户，content 原样回灌。
+        messages.append(_assistant_message(content, tool_calls))
+        for call in tool_calls:
             text, ok = await toolbox.invoke(call.name, call.arguments)
-            # result 存的是回灌给模型的那份原文：引用提取与生成侧护栏都读它，
-            # 中间不再做任何"顺手整理"，否则两份数据就有了分叉的机会。
+            # result 存的是回灌给模型的那份原文：引用提取与生成侧护栏都读它。
+            # 工具失败也照样进审计：ok=False 是证据，不是中断理由。
             traces.append(
                 ToolTrace(name=call.name, arguments=call.arguments, ok=ok, result=text)
             )
             messages.append({"role": "tool", "tool_call_id": call.id, "content": text})
         rounds += 1
 
-    if sink is not None:
-        sink["usage"] = usage
-    # 用满轮次仍未收敛：收口只要文字，同样流式吐
-    async for chunk in llm.complete_stream(messages):
-        yield chunk
 
 
 async def run_tool_loop(

@@ -45,18 +45,19 @@ class _FakeLlm:
 
 
 class _BrokenStreamLlm(_FakeLlm):
-    """非 fake 模式，但 complete_stream 中途抛错——模拟上游在流里挂掉。"""
+    """非 fake 模式，但流式一轮中途抛错——模拟上游在流里挂掉。"""
 
     is_fake = False
 
     async def complete(self, messages, *, tools=None):
         from app.llm.client import LlmResult, LlmUsage
 
-        # 不返回 tool_calls，让 stream_final_answer 直接开流
         return LlmResult(content="", usage=LlmUsage())
 
-    async def complete_stream(self, messages, *, tools=None):
-        yield "开头"
+    async def stream_round(self, messages, *, tools=None):
+        from app.llm.client import LlmStreamChunk
+
+        yield LlmStreamChunk(text="开头")
         raise UpstreamError("上游模型流式连接失败: ConnectError")
 
 

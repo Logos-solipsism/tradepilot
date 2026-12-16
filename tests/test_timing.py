@@ -199,8 +199,10 @@ def test_chat_timing_records_failed_stream(captured):
         async def complete(self, messages, *, tools=None):
             return LlmResult(content="", usage=LlmUsage())
 
-        async def complete_stream(self, messages, *, tools=None):
-            yield "开头"
+        async def stream_round(self, messages, *, tools=None):
+            from app.llm.client import LlmStreamChunk
+
+            yield LlmStreamChunk(text="开头")
             raise RuntimeError("上游断了")
 
     with _client(llm=_BrokenLlm()) as c:

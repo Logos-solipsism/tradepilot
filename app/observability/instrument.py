@@ -61,6 +61,26 @@ class CountedLlm:
             raise
         self._recorder.stage_since("llm.complete_stream", started)
 
+    def stream_round(self, messages, *, tools=None):
+        """流式的一整轮（含文本增量与收尾 result）。
+
+        计时仍记在 llm.complete_stream 阶段：流式回答每一轮都只打一次模型，
+        这个阶段的条数 = 流式模型调用次数。
+        """
+        return self._timed_round(self._inner.stream_round(messages, tools=tools))
+
+    async def _timed_round(self, stream):
+        started = time.perf_counter()
+        try:
+            async for event in stream:
+                yield event
+        except BaseException as exc:
+            self._recorder.stage_since(
+                "llm.complete_stream", started, error=type(exc).__name__
+            )
+            raise
+        self._recorder.stage_since("llm.complete_stream", started)
+
 
 class CountedToolbox:
     """给 CatalogToolbox 套一层：每次工具调用各记一段，失败也记。"""

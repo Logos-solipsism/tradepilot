@@ -26,7 +26,7 @@
 .venv\Scripts\python.exe -m app.eval.run_eval   # 检索评估（需要真实 embedding key）
 ```
 
-- **测试数基线 454（30 个 test_*.py），只许增不许减。** 不要为了跑绿删断言或 `@pytest.mark.skip`。
+- **测试数基线 483（33 个 test_*.py），只许增不许减。** 不要为了跑绿删断言或 `@pytest.mark.skip`。
 - 测试**不联网**：LLM 用 stub（`is_fake` / 自定义 fake client），embedding 在没 key 时走 fake 路径。
 - 改任何代码后都要跑 `pytest -q`。
 
@@ -52,7 +52,7 @@
 - `LangGraph` 的 `StateGraph` 三节点（plan / act / finalize），`recursion_limit` 按**最坏路径**换算，使单次请求模型调用次数有确定上界。
 - 工具是**只读**的（`search_products` / `get_product_detail` 等），不许加写操作。
 - 模型输出兜底是硬规则：空结果明示 `count=0` 禁止编造、缺失字段返回 `null` 不拿默认值顶替、工具失败收敛为 `ok=false` 而不中断主流程。
-- **流式只覆盖最终回答**：工具循环走非流式（要结构化 `tool_calls`），只有「模型决定不再调工具」那一次才 `complete_stream`。
+- **流式每一轮都只调用模型一次**：`stream_final_answer` 的每一轮（含带工具调用的轮）都走 `stream_round`（`stream_options.include_usage`，按 index 拼 `delta.tool_calls`）；一轮结束若累积出 `tool_calls` 就执行工具继续，否则结束。不再有「非流式先拿答案、再开流重说一遍」。同一轮同时吐文本与 `tool_calls` 时，已吐文本作为 preamble 保留，并把该轮 content 原样回灌 assistant 消息。非流式 `complete()` 路径不变。
 - `done` 帧必须**在会话落盘之后**才吐，它是「回答完整 + 已保存」的唯一信号。
 
 ## 7. 安全：票据与 Java 侧逐字一致

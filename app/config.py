@@ -84,6 +84,11 @@ class Settings:
     # 越界在构造期就炸，绝不透传给上游让它回一个 400 再来猜。
     llm_temperature: float = 0.0
     llm_top_p: float = 1.0
+    # 有界重试：总尝试次数（1 = 不重试）。默认 3 的理由是 429/5xx/超时多为偶发，
+    # 一次就放弃会把偶发抖动直接暴露成 /chat 的 502；但不设上限又会放大上游故障，
+    # 所以次数与退避都走配置、且在构造期校验，绝不无限重试。
+    llm_max_attempts: int = 3
+    llm_retry_backoff_seconds: float = 0.2
     session_backend: str = "memory"
     session_window: int = 20
     session_ttl_days: int = 7
@@ -120,6 +125,15 @@ class Settings:
             raise ValueError(f"LLM_TEMPERATURE 必须在 0~2 之间，收到 {self.llm_temperature!r}")
         if not 0.0 <= self.llm_top_p <= 1.0:
             raise ValueError(f"LLM_TOP_P 必须在 0~1 之间，收到 {self.llm_top_p!r}")
+        if self.llm_max_attempts < 1:
+            raise ValueError(
+                f"LLM_MAX_ATTEMPTS 必须 >= 1（1 表示不重试），收到 {self.llm_max_attempts!r}"
+            )
+        if self.llm_retry_backoff_seconds < 0:
+            raise ValueError(
+                "LLM_RETRY_BACKOFF_SECONDS 必须 >= 0，"
+                f"收到 {self.llm_retry_backoff_seconds!r}"
+            )
 
     @property
     def llm_is_fake(self) -> bool:
@@ -162,6 +176,8 @@ def load_settings() -> Settings:
         llm_timeout_seconds=_env_number("LLM_TIMEOUT_SECONDS", 30.0, float),
         llm_temperature=_env_number("LLM_TEMPERATURE", 0.0, float),
         llm_top_p=_env_number("LLM_TOP_P", 1.0, float),
+        llm_max_attempts=_env_number("LLM_MAX_ATTEMPTS", 3, int),
+        llm_retry_backoff_seconds=_env_number("LLM_RETRY_BACKOFF_SECONDS", 0.2, float),
         session_backend=_env_str("SESSION_BACKEND", "memory").lower(),
         session_window=_env_number("SESSION_WINDOW", 20, int),
         session_ttl_days=_env_number("SESSION_TTL_DAYS", 7, int),

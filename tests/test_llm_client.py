@@ -20,6 +20,9 @@ def _settings(**overrides) -> Settings:
         llm_api_key="sk-test",
         llm_model="test-model",
         llm_timeout_seconds=1.0,
+        # 这些用例断言的是"一次调用发几次请求"；默认 attempts=3 会把 500/超时
+        # 重试三次，所以这里显式关掉重试，计数断言保持原样（重试另有 test_llm_retry.py）。
+        llm_max_attempts=1,
     )
     base.update(overrides)
     return Settings(**base)
