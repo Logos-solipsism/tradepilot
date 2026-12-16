@@ -78,9 +78,15 @@ def _invoke(box, name: str, arguments) -> tuple[str, bool]:
 
 
 def test_tool_specs_shape():
-    assert isinstance(TOOL_SPECS, list) and len(TOOL_SPECS) == 2
+    # 需求从 2 个工具扩到 4 个：商品域两个 + 用户域两个
+    assert isinstance(TOOL_SPECS, list) and len(TOOL_SPECS) == 4
     by_name = {spec["function"]["name"]: spec for spec in TOOL_SPECS}
-    assert set(by_name) == {"search_products", "get_product_detail"}
+    assert set(by_name) == {
+        "search_products",
+        "get_product_detail",
+        "query_my_orders",
+        "query_my_after_sales",
+    }
     for spec in TOOL_SPECS:
         assert spec["type"] == "function"
         params = spec["function"]["parameters"]
@@ -88,8 +94,23 @@ def test_tool_specs_shape():
         assert params["additionalProperties"] is False
         assert isinstance(spec["function"]["description"], str)
         assert spec["function"]["description"]
+        # 用户身份不能成为模型可填的参数：schema 里不许出现 userId / user_id
+        for name in ("userId", "user_id"):
+            assert name not in params.get("properties", {}), spec["function"]["name"]
     assert by_name["search_products"]["function"]["parameters"]["required"] == ["query"]
     assert by_name["get_product_detail"]["function"]["parameters"]["required"] == ["product_id"]
+    orders = by_name["query_my_orders"]["function"]["parameters"]
+    assert orders["required"] == []
+    assert set(orders["properties"]) == {"order_no"}
+    after_sales = by_name["query_my_after_sales"]["function"]["parameters"]
+    assert after_sales["required"] == []
+    assert set(after_sales["properties"]) == {"order_no", "status"}
+    assert after_sales["properties"]["status"]["enum"] == [
+        "APPLIED",
+        "APPROVED",
+        "REJECTED",
+        "REFUNDED",
+    ]
 
 
 def test_unknown_tool_is_reported_not_raised():

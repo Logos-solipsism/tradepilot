@@ -14,6 +14,8 @@ from app.retrieval.vector_cache import VectorCache, build_vector_cache
 from app.security.ticket import TicketError, verify
 from app.session.base import SessionStore
 from app.tools.catalog_tools import CatalogToolbox
+from app.tools.order_client import AgentOrderClient
+from app.tools.order_tools import UserScopedToolbox
 
 
 @dataclass(frozen=True)
@@ -77,22 +79,32 @@ async def require_ticket(
         raise TicketInvalidError() from exc
     return TicketContext(user_id=user_id, trace_id=request.headers.get("X-Trace-Id"))
 
-def get_toolbox(request: Request) -> CatalogToolbox:
-    """给导购 Agent 用的工具集合。
+def get_toolbox(
+    request: Request,
+    ctx: TicketContext = Depends(require_ticket),
+) -> UserScopedToolbox:
+    """给导购 Agent 用的工具集合（每次请求一份用户作用域包装）。
 
-    按索引对象身份复用：toolbox 内部缓存了 BM25 索引，每次请求重造就等于每次重建
-    （与 /search 的 _Bm25Cache 同一策略）。索引被替换时缓存随之失效。
+    共享底座 CatalogToolbox 按索引对象身份缓存在 app.state（内部缓存 BM25，重建代价高），
+    它不含任何用户态。缓存里的 user_id 一旦成为实例字段，并发请求就会串用户，所以这里
+    每次请求新建 UserScopedToolbox，把票据里的 user_id 固定在这一个请求的实例上。
     """
     index = get_catalog_index(request)
     cached = getattr(request.app.state, "toolbox", None)
     if cached is not None and cached.index is index:
-        return cached
+        base = cached
+    else:
+        client = getattr(request.app.state, "catalog_client", None)
+        if client is None:
+            client = CatalogClient(request.app.state.settings)
+            request.app.state.catalog_client = client
+        base = CatalogToolbox(index, client)
+        request.app.state.toolbox = base
 
-    client = getattr(request.app.state, "catalog_client", None)
-    if client is None:
-        client = CatalogClient(request.app.state.settings)
-        request.app.state.catalog_client = client
-    toolbox = CatalogToolbox(index, client)
-    request.app.state.toolbox = toolbox
-    return toolbox
+    order_client = getattr(request.app.state, "order_client", None)
+    if order_client is None:
+        order_client = AgentOrderClient(request.app.state.settings)
+        request.app.state.order_client = order_client
+    # 注意：缓存的只是无用户态的 base；包装器不经 app.state 复用
+    return UserScopedToolbox(base, ctx.user_id, order_client)
 

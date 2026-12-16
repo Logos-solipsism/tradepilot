@@ -29,6 +29,8 @@ from typing import TYPE_CHECKING
 
 from pydantic import BaseModel
 
+from app.tools.specs import TOOL_DETAIL, TOOL_SEARCH
+
 if TYPE_CHECKING:  # 只在类型检查时引入：本模块不该为了一个注解就把 LangGraph 拖进来
     from app.agent.loop import ToolTrace
 
@@ -74,6 +76,10 @@ def extract_sources(traces: list["ToolTrace"]) -> list[Source]:
     sources: list[Source] = []
     for trace in traces:
         if not getattr(trace, "ok", False):
+            continue
+        # 只有商品域工具的结果能证明"这是个可引用的商品"：订单/售后返回里的
+        # product_id 是购买记录明细，不是可推荐的在售商品，不能变成引用卡片。
+        if getattr(trace, "name", "") not in (TOOL_SEARCH, TOOL_DETAIL):
             continue
         try:
             data = json.loads(getattr(trace, "result", "") or "")

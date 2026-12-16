@@ -25,7 +25,7 @@ from app.observability.instrument import CountedLlm, CountedToolbox
 from app.observability.timing import StageRecorder, span
 from app.session.base import SessionStore
 from app.session.compaction import compact, inject_summary, should_compact
-from app.tools.catalog_tools import CatalogToolbox
+from app.tools.order_tools import UserScopedToolbox
 
 log = logging.getLogger(__name__)
 
@@ -40,7 +40,7 @@ async def chat(
     ctx: TicketContext = Depends(require_ticket),
     store: SessionStore = Depends(get_session_store),
     llm: LlmClient = Depends(get_llm_client),
-    toolbox: CatalogToolbox = Depends(get_toolbox),
+    toolbox: UserScopedToolbox = Depends(get_toolbox),
 ):
     session_id = body.session_id or str(uuid.uuid4())
     trace_id = body.trace_id or ctx.trace_id

@@ -15,7 +15,7 @@ from app.mcp import protocol
 from app.mcp.schema import to_mcp_tools
 from app.mcp.server import McpServer
 from app.retrieval.catalog import ProductDetail, ProductDoc, SkuDoc
-from app.tools.catalog_tools import TOOL_SPECS, CatalogToolbox
+from app.tools.catalog_tools import TOOL_SPECS, TOOL_SPECS_PUBLIC, CatalogToolbox
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -85,10 +85,10 @@ def test_tools_list_is_converted_from_tool_specs_not_handwritten():
     resp = _call(_server(), {"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
     tools = resp["result"]["tools"]
 
-    # 工具名与顺序都与 TOOL_SPECS 一致：转换不能增删工具
-    assert [t["name"] for t in tools] == [spec["function"]["name"] for spec in TOOL_SPECS]
+    # MCP 只暴露商品域公开组：工具名与顺序都与 TOOL_SPECS_PUBLIC 一致
+    assert [t["name"] for t in tools] == [spec["function"]["name"] for spec in TOOL_SPECS_PUBLIC]
 
-    for tool, spec in zip(tools, TOOL_SPECS):
+    for tool, spec in zip(tools, TOOL_SPECS_PUBLIC):
         function = spec["function"]
         assert tool["description"] == function["description"]
         # inputSchema 与 TOOL_SPECS 的参数**逐字段相同**：手写第二份就会在这里漂移
@@ -99,6 +99,18 @@ def test_tools_list_is_converted_from_tool_specs_not_handwritten():
     assert search["inputSchema"]["required"] == ["query"]
     assert search["inputSchema"]["properties"]["top_k"]["maximum"] == 20
     assert search["inputSchema"]["additionalProperties"] is False
+
+
+def test_tools_list_hides_user_scoped_tools():
+    """MCP 没有票据上下文，绝不能暴露 query_my_orders / query_my_after_sales。"""
+    resp = _call(_server(), {"jsonrpc": "2.0", "id": 11, "method": "tools/list"})
+    names = [t["name"] for t in resp["result"]["tools"]]
+    assert names == ["search_products", "get_product_detail"]
+    assert "query_my_orders" not in names
+    assert "query_my_after_sales" not in names
+    for tool in resp["result"]["tools"]:
+        assert "user_id" not in tool["inputSchema"].get("properties", {})
+        assert "userId" not in tool["inputSchema"].get("properties", {})
 
 
 def test_tools_list_does_not_alias_tool_specs_objects():
@@ -260,5 +272,5 @@ def test_stdout_carries_only_json_rpc_frames():
     frames = [json.loads(line) for line in lines]
     assert [f["id"] for f in frames] == [1, 2, 3]
     assert frames[0]["result"]["serverInfo"]["name"] == "tradepilot"
-    assert len(frames[1]["result"]["tools"]) == len(TOOL_SPECS)
+    assert len(frames[1]["result"]["tools"]) == len(TOOL_SPECS_PUBLIC)
     assert frames[2]["error"]["code"] == protocol.METHOD_NOT_FOUND

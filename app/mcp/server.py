@@ -1,4 +1,8 @@
-"""MCP Server（stdio 传输）：把 CatalogToolbox 的两个只读工具用协议暴露出去。
+"""MCP Server（stdio 传输）：把商品域两个只读工具用协议暴露出去。
+
+用户域工具（query_my_orders / query_my_after_sales）不在 MCP 暴露：MCP 进程没有
+票据上下文，拿不到可信 userId，暴露出去要么串用户要么只能编造身份。所以工具定义
+拆成两组，MCP 只用 TOOL_SPECS_PUBLIC。
 
 **转发而不是重实现**：tools/call 一律转给 `CatalogToolbox.invoke`，参数校验、错误收敛、
 结果截断全部沿用工具层那一份实现。MCP 在这里只是一层"传输"，不是第二套业务语义——
@@ -27,7 +31,7 @@ from app.mcp import protocol
 from app.mcp.protocol import RpcError, is_valid_id, make_error, make_result
 from app.mcp.schema import to_mcp_tools
 from app.retrieval.catalog import CatalogClient, CatalogIndex
-from app.tools.catalog_tools import TOOL_SPECS, CatalogToolbox
+from app.tools.catalog_tools import TOOL_SPECS_PUBLIC, CatalogToolbox
 
 log = logging.getLogger(__name__)
 
@@ -51,9 +55,9 @@ class McpServer:
         server_version: str = VERSION,
     ) -> None:
         self._toolbox = toolbox
-        # 只在构造时取一次 TOOL_SPECS：tools/list 的结果必须与 tools/call 实际
-        # 接受的参数是同一份，中途换一份就等于对外宣称了并不存在的契约
-        self._specs = TOOL_SPECS if specs is None else specs
+        # 默认只暴露商品域（公开组）：用户域工具需要票据，MCP 没有可信 userId。
+        # tools/list 的结果必须与 tools/call 实际接受的参数是同一份。
+        self._specs = TOOL_SPECS_PUBLIC if specs is None else specs
         self._server_version = server_version
 
     async def handle(self, message) -> dict | None:

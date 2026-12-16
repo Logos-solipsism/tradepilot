@@ -19,79 +19,27 @@ import logging
 from app.errors import UpstreamError
 from app.retrieval.bm25 import BM25Index
 from app.retrieval.catalog import CatalogClient, CatalogIndex, ProductDetail
+# 工具定义单独成模块并按公开/用户域分组（见 specs.py）：
+# 这里只重新导出，旧调用方（loop / tests）的 import 路径不变。
+from app.tools.specs import (
+    AFTER_SALE_STATUSES,
+    DEFAULT_TOP_K,
+    MAX_QUERY_CHARS,
+    MAX_TOOL_RESULT_CHARS,
+    MAX_TOP_K,
+    TOOL_DETAIL,
+    TOOL_MY_AFTER_SALES,
+    TOOL_MY_ORDERS,
+    TOOL_SEARCH,
+    TOOL_SPECS,
+    TOOL_SPECS_PUBLIC,
+    TOOL_SPECS_USER,
+    TRUNCATED_SUFFIX,
+)
 
 log = logging.getLogger(__name__)
 
-# 单个工具结果回灌给模型的字符上限（理由见模块 docstring）
-MAX_TOOL_RESULT_CHARS = 2000
-TRUNCATED_SUFFIX = "...(已截断)"
-
-DEFAULT_TOP_K = 8
-MAX_TOP_K = 20
-MAX_QUERY_CHARS = 200
-
-TOOL_SEARCH = "search_products"
-TOOL_DETAIL = "get_product_detail"
-
 _ERR_BAD_JSON = '{"error":"工具参数不是合法 JSON"}'
-
-TOOL_SPECS: list[dict] = [
-    {
-        "type": "function",
-        "function": {
-            "name": TOOL_SEARCH,
-            "description": (
-                "按自然语言关键词搜索在售商品，只读。"
-                "用户问有没有某类商品、要推荐、要比价时用它。"
-                "返回命中商品的 id、标题、最低价（单位：分）与 SKU 数量；"
-                "count 为 0 表示确实没有匹配商品，不要自行编造。"
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "query": {
-                        "type": "string",
-                        "minLength": 1,
-                        "maxLength": MAX_QUERY_CHARS,
-                        "description": "搜索关键词，通常是用户原话里的商品需求，不要带寒暄",
-                    },
-                    "top_k": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "maximum": MAX_TOP_K,
-                        "default": DEFAULT_TOP_K,
-                        "description": f"返回条数，默认 {DEFAULT_TOP_K}，最多 {MAX_TOP_K}",
-                    },
-                },
-                "required": ["query"],
-                "additionalProperties": False,
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": TOOL_DETAIL,
-            "description": (
-                "按商品 id 查详情与全部在售 SKU，只读。"
-                "需要具体规格、价格或库存时用它，product_id 必须来自 search_products 的结果，"
-                "不要自己编 id。返回价格单位是分。"
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "product_id": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "description": "商品 id，来自 search_products 返回的 items[].id",
-                    }
-                },
-                "required": ["product_id"],
-                "additionalProperties": False,
-            },
-        },
-    },
-]
 
 
 def _error(message: str) -> str:
@@ -114,6 +62,17 @@ def _as_int(value) -> int | None:
     if isinstance(value, bool) or not isinstance(value, int):
         return None
     return value
+
+
+def _parse_arguments(arguments: str) -> tuple[dict | None, str | None]:
+    """解析工具入参：非法 JSON 或非对象都收敛成同一条错误，绝不向上抛。"""
+    try:
+        raw = json.loads(arguments)
+    except (TypeError, ValueError):
+        return None, _ERR_BAD_JSON
+    if not isinstance(raw, dict):
+        return None, _ERR_BAD_JSON
+    return raw, None
 
 
 class CatalogToolbox:
@@ -143,18 +102,19 @@ class CatalogToolbox:
         """执行一次工具调用，返回 (给模型看的结果文本, 是否成功)。
 
         任何失败都收敛成 (错误 JSON, False)，绝不向上抛：一次参数写错不该让整个 /chat 502。
+        共享实例只接公开的商品域工具：用户域工具必须经 UserScopedToolbox 绑定票据身份，
+        这里没有用户上下文，直接拒绝而不是猜一个 userId。
         """
-        try:
-            raw = json.loads(arguments)
-        except (TypeError, ValueError):
-            return _ERR_BAD_JSON, False
-        if not isinstance(raw, dict):
-            return _ERR_BAD_JSON, False
+        raw, error = _parse_arguments(arguments)
+        if error is not None:
+            return error, False
 
         if name == TOOL_SEARCH:
             return await self._search(raw)
         if name == TOOL_DETAIL:
             return await self._detail(raw)
+        if name in (TOOL_MY_ORDERS, TOOL_MY_AFTER_SALES):
+            return _error("该工具需要登录用户上下文"), False
         return _error(f"未知工具: {name}"), False
 
     async def _search(self, raw: dict) -> tuple[str, bool]:

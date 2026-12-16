@@ -116,6 +116,35 @@ def test_dirty_results_are_skipped_not_raised(result: str):
     assert extract_sources([_trace("search_products", result)]) == []
 
 
+def test_order_and_after_sale_results_never_yield_sources():
+    """sources 只认商品域工具；订单明细里的 product_id / sku_id 不是商品引用。"""
+    traces = [
+        _trace(
+            "query_my_orders",
+            json.dumps({"count": 1, "items": [{
+                "order_no": "O-1", "status": "PAID", "total_amount": 12900,
+                "pay_amount": 12900, "create_time": "", "pay_time": "",
+                "ship_time": "", "finish_time": "",
+                "items": [{"product_id": 7, "sku_id": 11, "sku_code": "RUN-40",
+                           "spec_desc": "40 码", "price": 12900, "quantity": 1,
+                           "item_amount": 12900}],
+            }]}, ensure_ascii=False),
+        ),
+        _trace(
+            "query_my_after_sales",
+            json.dumps({"count": 1, "items": [{
+                "after_sale_no": "AS-1", "order_no": "O-1", "amount": 12900,
+                "reason": "尺码不合适", "status": "APPLIED", "remark": "",
+                "refund_time": "", "create_time": "",
+            }]}, ensure_ascii=False),
+        ),
+        # 即便某个订单结果里恰好出现 id/title 形状，也不能被订单/售后工具带成引用
+        _trace("query_my_orders", _search([{"id": 7, "title": "不是在售商品引用"}])),
+    ]
+
+    assert extract_sources(traces) == []
+
+
 def test_same_product_from_two_tools_appears_once():
     """同一个商品被搜索命中原样返回、又被详情查过一次，只该出现一条（按出现顺序保留第一条）。"""
     traces = [

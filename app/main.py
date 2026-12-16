@@ -14,6 +14,7 @@ from app.errors import AppError
 from app.llm.client import LlmClient
 from app.retrieval.catalog import CatalogClient, CatalogIndex
 from app.retrieval.vector_cache import build_vector_cache
+from app.tools.order_client import AgentOrderClient
 from app.session.base import SessionStore
 from app.session.factory import create_session_store
 
@@ -33,6 +34,7 @@ def create_app(
     llm_client: LlmClient | None = None,
     session_store: SessionStore | None = None,
     catalog_client: CatalogClient | None = None,
+    order_client: AgentOrderClient | None = None,
 ) -> FastAPI:
     _configure_logging()
     resolved = settings if settings is not None else get_settings()
@@ -50,8 +52,10 @@ def create_app(
                 app.state.catalog_client,
                 ttl_seconds=app.state.settings.catalog_cache_ttl_seconds,
             )
+        if app.state.order_client is None:
+            app.state.order_client = AgentOrderClient(app.state.settings)
         yield
-        for client in (app.state.llm_client, app.state.catalog_client):
+        for client in (app.state.llm_client, app.state.catalog_client, app.state.order_client):
             if client is not None and hasattr(client, "aclose"):
                 await client.aclose()
 
@@ -60,6 +64,7 @@ def create_app(
     app.state.llm_client = llm_client
     app.state.session_store = session_store
     app.state.catalog_client = catalog_client
+    app.state.order_client = order_client
     # 索引在 lifespan 里按注入的 client 建；测试可直接覆盖 app.state.catalog_index
     app.state.catalog_index = None
     # 第三路的缓存（文档向量 + query 向量）。在**装配期**就建：它决定"向量路是真的
