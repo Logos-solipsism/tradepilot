@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Protocol, runtime_checkable
 
 Message = dict[str, str]
@@ -9,6 +10,19 @@ Message = dict[str, str]
 
 def session_key(user_id: int, session_id: str) -> str:
     return f"tradepilot:session:{user_id}:{session_id}"
+
+
+def compaction_key(user_id: int, session_id: str) -> str:
+    # 沿用会话 key 的前缀：clear(user_id) 的 SCAN 前缀能一并清掉，不会留下孤儿摘要
+    return f"{session_key(user_id, session_id)}:compaction"
+
+
+@dataclass(frozen=True)
+class CompactionState:
+    """摘要 + 覆盖游标：covered 表示当前存储历史开头有多少条已被摘要覆盖。"""
+
+    summary: str
+    covered: int = 0
 
 
 def trim_window(messages: list[Message], window: int) -> list[Message]:
@@ -37,4 +51,21 @@ class SessionStore(Protocol):
         ...
 
     async def clear(self, user_id: int) -> None:
+        ...
+
+
+@runtime_checkable
+class CompactionStore(Protocol):
+    """会话存储的可选扩展：持久化摘要与覆盖游标。
+
+    单独成 Protocol 而不是扩 SessionStore：不实现这两个方法的旧后端仍满足
+    SessionStore，可继续按原有行为工作。
+    """
+
+    async def load_compaction(self, user_id: int, session_id: str) -> CompactionState | None:
+        ...
+
+    async def save_compaction(
+        self, user_id: int, session_id: str, state: CompactionState
+    ) -> None:
         ...

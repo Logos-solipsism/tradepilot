@@ -23,8 +23,8 @@ from app.api.schemas import ApiEnvelope, ChatData, ChatRequestBody, Usage
 from app.llm.client import LlmClient
 from app.observability.instrument import CountedLlm, CountedToolbox
 from app.observability.timing import StageRecorder, span
-from app.session.base import SessionStore
-from app.session.compaction import compact, inject_summary, should_compact
+from app.session.base import CompactionState, SessionStore
+from app.session.compaction import compact_incremental, inject_summary, should_compact
 from app.tools.order_tools import UserScopedToolbox
 
 log = logging.getLogger(__name__)
@@ -59,7 +59,9 @@ async def chat(
     # 历史够长时先压成"摘要 + 最近几条"，再交给 Agent。
     # 放在这里而不是存储层，是因为压缩要调模型：落盘那一步必须保持确定、快、可重试
     # （理由见 app/session/compaction.py 的模块 docstring）。
-    system_prompt, history_for_llm = await _prepare_context(llm, history, timing)
+    system_prompt, history_for_llm = await _prepare_context(
+        llm, history, timing, store=store, user_id=ctx.user_id, session_id=session_id
+    )
 
     # 流式：只在显式要求时走。默认路径（stream=False）与改动前逐字一致，
     # Java 侧仍按原来的信封解析，不受任何影响。
@@ -135,22 +137,78 @@ async def chat(
     )
 
 
-async def _prepare_context(llm, history: list[dict], timing=None) -> tuple[str, list[dict]]:
+async def _load_compaction(store, user_id, session_id) -> CompactionState | None:
+    """读已持久化的摘要与覆盖游标；旧后端没有这个方法时按"无摘要"降级。"""
+    if store is None or user_id is None or session_id is None:
+        return None
+    loader = getattr(store, "load_compaction", None)
+    if not callable(loader):
+        return None
+    try:
+        state = await loader(user_id, session_id)
+    except Exception as exc:  # noqa: BLE001 - 读摘要失败不能影响这一轮回答
+        log.warning("读取摘要失败，按无摘要降级: %s", type(exc).__name__)
+        return None
+    if not isinstance(state, CompactionState):
+        return None
+    return state
+
+
+async def _save_compaction(store, user_id, session_id, state: CompactionState) -> None:
+    """写摘要与游标；旧后端没有这个方法时什么都不做（只在内存里生效）。"""
+    if store is None or user_id is None or session_id is None:
+        return
+    saver = getattr(store, "save_compaction", None)
+    if not callable(saver):
+        return
+    try:
+        await saver(user_id, session_id, state)
+    except Exception as exc:  # noqa: BLE001 - 写摘要失败不能影响这一轮回答
+        log.warning("写入摘要失败: %s", type(exc).__name__)
+
+
+async def _prepare_context(
+    llm,
+    history: list[dict],
+    timing=None,
+    *,
+    store=None,
+    user_id=None,
+    session_id=None,
+) -> tuple[str, list[dict]]:
     """决定这一轮把哪些历史、配哪份 system prompt 交给 Agent。
 
-    返回 (system_prompt, 历史)。未达阈值时**原样返回**同一份历史对象——
-    没触发压缩的请求与接压缩之前逐字一致，多出来的那层判断不该改变任何行为。
-
-    压缩失败的降级发生在 `compact` 内部：返回 ("", trim_window(...))，
-    于是这里只需要判空，不必再包一层 try。
+    摘要与覆盖游标按 (user_id, session_id) 持久化在会话 store 里：
+    - 投给模型的最近历史是本轮仍要用到的部分（游标之后的）；
+    - 只有"尚未被摘要覆盖的消息数"超过阈值才再次调用压缩器；
+    - 只压游标之后、保留区之前的新增消息，旧摘要作为上下文一并合并；
+    - 压缩失败 / 空摘要 / fake 模式：旧摘要继续注入，游标与存储保持原样。
     """
-    if not should_compact(history):
-        return SYSTEM_PROMPT, history
+    state = await _load_compaction(store, user_id, session_id) if history else None
+    summary = state.summary if state else ""
+    covered = min(max(state.covered if state else 0, 0), len(history))
+
+    if not should_compact(history, covered=covered):
+        recent = history[covered:] if covered else history
+        return inject_summary(SYSTEM_PROMPT, summary), recent
 
     with span(timing, "session.compact"):
-        summary, kept = await compact(history, llm)
+        new_summary, kept = await compact_incremental(
+            history, covered, llm, previous_summary=summary
+        )
+    if not new_summary:
+        # 失败不覆盖旧摘要、不推进游标：下一次越线还会重新尝试压这些新增消息
+        return inject_summary(SYSTEM_PROMPT, summary), kept
+
+    new_covered = len(history) - len(kept)
+    await _save_compaction(
+        store,
+        user_id,
+        session_id,
+        CompactionState(summary=new_summary, covered=new_covered),
+    )
     # 摘要进 system prompt 而不是伪装成一条消息：伪装会污染角色语义（见 compaction 模块说明）
-    return inject_summary(SYSTEM_PROMPT, summary), kept
+    return inject_summary(SYSTEM_PROMPT, new_summary), kept
 
 
 async def _sse_stream(

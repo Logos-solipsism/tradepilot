@@ -28,6 +28,12 @@
 会以为用户真的说过那句话，或者以为系统自己给过那个承诺；而摘要里必然包含模型的
 转述与省略，一旦被当成"原话"，后续的引用、审计、以及"用户到底要什么"的判断就都
 不可信了。所以压缩结果只以**文本**形式拼进 system prompt（见 `inject_summary`）。
+
+**持久化与增量**：摘要和"覆盖到存储历史第几条"的游标一起按 (user_id, session_id)
+存在会话 store 里（`CompactionState`，见 `SessionStore` 之外的可选
+`CompactionStore` Protocol）。触发条件看的是**尚未被覆盖的条数**而不是窗口内总条数；
+下次压缩只把"游标之后、保留区之前"的新增消息交给压缩器（旧摘要作为合并上下文一起带上，
+不重喂已覆盖的原始消息）。压缩失败 / 空摘要 / fake 模式时不推进游标、不覆盖旧摘要。
 """
 
 from __future__ import annotations
@@ -57,15 +63,28 @@ SUMMARIZE_SYSTEM_PROMPT = (
 ROLE_LABELS = {"user": "用户", "assistant": "导购"}
 
 
-def should_compact(messages: list[Message], threshold: int = DEFAULT_THRESHOLD) -> bool:
-    """历史条数超过阈值才压缩。
+def uncovered_count(messages: list[Message], covered: int) -> int:
+    """尚未被摘要覆盖的消息条数。covered 是已覆盖的存储历史前缀长度。"""
+    return max(0, len(messages) - max(0, covered))
+
+
+def should_compact(
+    messages: list[Message],
+    threshold: int = DEFAULT_THRESHOLD,
+    *,
+    covered: int = 0,
+) -> bool:
+    """尚未被摘要覆盖的历史条数超过阈值才压缩。
+
+    按覆盖条数而不是窗口内总条数判断：摘要已经覆盖过的部分不会再触发一次压缩，
+    这样才会"触发一次之后过若干轮才再次越线"，而不是每轮都压同一批历史。
 
     threshold <= 0 视为**关闭**：给运维一个不用改代码就能停掉这条路径的开关，
     而不是留一个"设成 0 就每轮都压缩"的陷阱。
     """
     if threshold <= 0:
         return False
-    return len(messages) > threshold
+    return uncovered_count(messages, covered) > threshold
 
 
 def inject_summary(system_prompt: str, summary: str) -> str:
@@ -90,39 +109,59 @@ async def compact(
     `trim_window(messages, keep_recent)`——也就是"没有压缩时本来会怎样"，
     于是"压缩坏了"与"没接压缩"对调用方是同一个结果，不会让请求挂掉。
     """
-    # 先把降级答案算出来：下面每条失败分支都直接返回它，不必各写一遍
+    return await compact_incremental(messages, covered=0, llm=llm, keep_recent=keep_recent)
+
+
+async def compact_incremental(
+    messages: list[Message],
+    covered: int,
+    llm,
+    previous_summary: str = "",
+    keep_recent: int = DEFAULT_KEEP_RECENT,
+) -> tuple[str, list[Message]]:
+    """只压"游标之后、保留区之前"的新增消息，返回 (新摘要, 保留的最近消息)。
+
+    旧摘要作为已有上下文一并交给压缩器合并，但**不会重新喂已覆盖的原始消息**。
+    失败 / 空摘要 / fake 模式一律返回 ("", kept)：调用方据此保留旧摘要且不推进游标，
+    不会用空摘要覆盖已有摘要，也不会写入存储（fake 模式不写）。
+    """
     kept = trim_window(messages, keep_recent)
-    dropped = messages[: len(messages) - len(kept)]
-    if not dropped:
+    keep_start = len(messages) - len(kept)
+    start = max(0, covered)
+    fresh = messages[start:keep_start] if start < keep_start else []
+    if not fresh:
         return "", kept
 
-    # fake 模式（没配 key）压根不会有真摘要：占位文案一旦被当成摘要拼进 system prompt，
-    # 模型会读到一段"[dev] 模型未配置"，比不压缩更糟。所以这里如实跳过。
     if getattr(llm, "is_fake", False):
         log.info("跳过上下文压缩：LLM 处于 fake 模式，不伪造摘要")
         return "", kept
 
     try:
-        summary = await _summarize(llm, dropped)
+        summary = await _summarize(llm, fresh, previous_summary)
     except Exception as exc:  # noqa: BLE001 - 压缩失败绝不能影响这一轮回答
         log.warning("上下文压缩失败，降级为 trim_window: %s", type(exc).__name__)
         return "", kept
 
     if not summary:
-        # 上游正常返回但内容为空：同样是"没压出东西"，按失败处理
         log.warning("上下文压缩返回空摘要，降级为 trim_window")
         return "", kept
 
-    log.info("上下文压缩完成：%d 条历史 → 保留 %d 条 + %d 字摘要",
-             len(messages), len(kept), len(summary))
+    log.info(
+        "上下文压缩完成：%d 条历史（新增 %d 条，已覆盖 %d 条）→ 保留 %d 条 + %d 字摘要",
+        len(messages), len(fresh), len(messages) - len(kept) - len(fresh), len(kept), len(summary),
+    )
     return summary, kept
 
 
-async def _summarize(llm, dropped: list[Message]) -> str:
+async def _summarize(llm, fresh: list[Message], previous_summary: str = "") -> str:
     """一次不带工具的模型调用：压缩是纯文本任务，给 tools 只会让它多绕一圈。"""
+    body = _render(fresh)
+    if previous_summary:
+        # 增量合并：让压缩器把旧摘要与新滑出的对话合成一份新摘要，避免丢掉更早的事实
+        body = f"【已有摘要】\n{previous_summary}\n\n【新增对话】\n{body}"
     prompt = [
         {"role": "system", "content": SUMMARIZE_SYSTEM_PROMPT},
-        {"role": "user", "content": _render(dropped)},
+        {"role": "user", "content": body},
     ]
     result = await llm.complete(prompt)
     content = getattr(result, "content", "")
