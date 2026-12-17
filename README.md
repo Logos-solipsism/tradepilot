@@ -60,7 +60,15 @@ Java 侧仓库：[Logos-solipsism/trademall](https://github.com/Logos-solipsism/
 
 ## 📸 截图
 
-<p align="center"><em>截图待补：本地跑起服务（uvicorn app.main:app）后可补；当前仓库没有提交任何 png/jpg 截图。</em></p>
+> 本地真实运行 `uvicorn app.main:app --host 127.0.0.1 --port 8010` 后截的 `/docs` 页面（1440×900 @2x）。接口定义由代码里的 Pydantic 模型生成，不是手写文档。
+
+**Swagger 总览** — `/docs` 的 OpenAPI 总览：`/health`、`/search`、`/chat` 三组接口，全部要 `X-Internal-Ticket`（`/health` 除外）
+
+<p align="center"><img src="docs/screenshots/tradepilot-01-swagger.png" width="900"></p>
+
+**`POST /chat` 请求体契约** — 展开后的 schema：`message` / `session_id` / `trace_id` / `stream`，`stream=true` 时返回 SSE
+
+<p align="center"><img src="docs/screenshots/tradepilot-02-swagger-chat.png" width="900"></p>
 
 ## 🧩 功能总览
 
@@ -352,7 +360,7 @@ tradepilot/
 
 **CI**（`.github/workflows/ci.yml`）：push 到 `main` 与 pull_request 触发，`ubuntu-latest` + Python 3.12，三步：安装 `requirements-dev.txt` → `python -m pytest -q`。CI 里不需要 MySQL / Redis / 大模型 key：测试全部离线，LLM 调用用 `httpx.MockTransport` 注入假响应，商品目录用假 client 注入；也不加 lint / type-check / 覆盖率步骤（项目里没有 ruff / mypy 配置，加了必然红）。
 
-**部署**：仓库当前没有 Dockerfile 或 docker-compose.yml（本机 Docker 未运行、无 MySQL）；部署方式是按「🚀 快速开始」用 uvicorn 启动，配置见「🔑 环境变量」：
+**部署**：仓库当前没有 Dockerfile 或 docker-compose.yml，部署方式是按「🚀 快速开始」用 uvicorn 启动，配置见「🔑 环境变量」：
 
 ```bash
 .venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8010
@@ -554,7 +562,7 @@ ts 为 Unix 秒，容差 ±300s；`INTERNAL_SECRET` 为空时 fail-closed（全�
 
 - **真实生成侧评测的范围有限**：2026-12 用真实 key（model=deepseek-flash，OpenAI 兼容上游）跑过 `python -m app.eval.run_gen_eval`，22 条用例三率（id 守界率 / 价格守界率 / 工具使用率）全 1.000，usage input=85506 / output=6853 / total=92359（每用例均值 input=3886.6 / output=311.5 / total=4198.1），工具调用 37 次（1.68/例），总耗时 318.20s（14.46s/例），失败明细 0。局限：**单次运行、单模型、公开商品域 FixtureToolbox（不是 Java `/api/agent` 真目录，不是线上流量）；用户域工具（`query_my_orders` / `query_my_after_sales`）的真实上游未在真 key 下验证**。之前不完整数字 input=85652 / output=6860 是修流式 usage 漏账前的，不要引用。
 - **真实生成侧评测为单次运行、未做多次采样统计**；**preamble（某轮同时吐文本又带 `tool_calls`）会进最终落盘 answer，没有额外去重/截断**；**fake 模式仍走 `complete_stream` 旧路径（usage 为 0）**。
-- 本机 Docker 未运行、无 MySQL，商品目录索引只有 mock 级证据；真实 `trademall /api/agent/products` 分页拉取未做过端到端。
+- **目录索引的真实端到端已跑通，但只跑过一次单机验证**：2026-12 在本机用 Docker Compose 起 MySQL / Redis / RocketMQ 后，`CatalogClient.fetch_all()` 按 `limit`/`offset` 从真实 `trademall /api/agent/products` 拉到 **6 条在售商品**（`/search` 返回 `indexed=6`），`search_products` 对「耳机」「降噪耳机」「机械键盘」「充电」分别返回 3 / 3 / 3 / 2 条。局限：种子数据的商品**没有 SKU**（`sku_count` 全 0、`min_price` 全 `null`），所以价格与规格字段在这条链路上从来没有真实值，只有 `title` / `description` 有；也不是线上流量。
 - 检索质量只在自建 150 条语料上测过，不是线上流量。
 - 向量召回已在真实 `BAAI/bge-m3` 下评估过：**MRR@10 0.939 → 0.952~0.953、paraphrase MRR 0.814 → 0.873~0.878**，但 **Recall@10 持平（0.946 → 0.945）、para-semantic R 略降（0.804 → 0.791）**。所以准确的说法是「改善排序、没改善召回」，任何「提升了召回率」的表述都与实测不符。
 - **上游 embedding 不是确定性接口**：同一文本连调三次向量最大绝对误差 `~1.2e-3`，余弦 0.99996。因此向量路相关的 NDCG/MRR 每次跑会浮动 ±0.001~0.005，**不要用单次结果做小数点后三位的断言**；Recall 不受影响（名次互换不改变是否进前 10）。
@@ -563,7 +571,7 @@ ts 为 Unix 秒，容差 ±300s；`INTERNAL_SECRET` 为空时 fail-closed（全�
 - **降级对调用方不可见**：`/search` 的响应体没有「本次走的是两路还是三路」的字段（`hits` 只有五个字段，Java 侧逐字解析）。发现降级只有两条路：服务端日志（WARNING + 状态切换行）、以及自己比对两路/三路的排名差异。
 - **哈希降级在生产里只会「看起来一切正常」**：没配 `EMBEDDING_API_KEY` 时向量路照跑，但它只有字面重叠能力。启动日志会有一行醒目 WARNING（`is_fake=True`），除此之外**没有别的线上自检手段**——`/health` 没有暴露 `is_fake`。
 - **上下文压缩的阈值是估出来的，不是测出来的**：`DEFAULT_THRESHOLD=12` / `DEFAULT_KEEP_RECENT=6` 是按「每轮 2 条消息、窗口 20 条」和一次摘要调用的固定开销推出来的，**没有**在真实流量上做过「压缩 vs 不压缩谁更省」的对照实验。阈值必须严格小于 `SESSION_WINDOW`，否则存储层先把历史裁到窗口以内、压缩一次都不会触发。压缩跳过 fake 模式（没有 key 时不伪造摘要）；压缩失败或返回空摘要时保留旧摘要与旧游标，本轮仍按 `trim_window` 截最近 6 条交给模型。
-- **MCP Server 只做过 stdio，工具层没被真实上游验证过**：协议帧、schema 同源、错误码都有单测；但它连的是同一个 `CatalogToolbox`，而那个工具箱依赖的 `trademall /api/agent/products` 在本机**从未端到端跑通**（见上一条目录索引）。所以这条链路里「协议通」是验证过的，「真实商品数据能流过去」没有。另外**没有任何真实 MCP 客户端**（Claude Desktop 等）接过它，只有自己写的 subprocess 测试跑了三帧。
+- **MCP Server 只做过 stdio，且仍无真实 MCP 客户端**：协议层（JSON-RPC 2.0 帧、`initialize` 回 `protocolVersion 2025-06-18`、schema 与 `TOOL_SPECS_PUBLIC` 同源、错误码）有单测，也在真实上游下喂过三帧（`initialize` / `tools/call search_products` / `tools/call get_product_detail`，返回 `count=3`、商品 `9001` 的详情），stderr 无异常。但**没有任何真实 MCP 客户端**（Claude Desktop 等）接过它，只有自己写的 subprocess 测试跑过这三帧；而且那三帧是**手工喂 stdin 的一次性验证**，不在 CI 里，CI 仍只跑离线单测。
 - **压缩只在 `/chat` 生效，且发生在应用层**：会话存储里落盘的仍是窗口内的原始历史，摘要与覆盖游标另起一个 key 存在同一个 store（`<session_key>:compaction`）。Redis 后端下摘要随会话跨 worker 共享；memory 后端仍是进程内各存各的。压缩没有跨进程互斥：同一会话的两个请求同时越线时会各压一次，后写的 state 覆盖先写的（覆盖游标取自各自读到的历史长度）。
 - **query 向量缓存是进程内的**：多 worker 部署时每个 worker 各有一份 256 条的 LRU，命中率按 worker 数打折；跨进程共享（Redis）那还没做。
 - **文档向量和 query 向量共用同一份 256 条 LRU**：目录有 N 条商品时，稳态下留给 query 的槽位只有 `256 - N`。N=150 时约 106 个 query 槽位够用；若线上目录涨到几百上千条，文档向量会开始把 query 缓存挤出去（正确性不受影响，只是命中率下降）——届时应把两层缓存拆成独立容量，那需要在 `VectorIndex` 上开一个旁路，还没做。
@@ -602,9 +610,7 @@ BM25 无上界、余弦在 0~1，量纲不可比；按名次投票（`1/(k+rank)
 
 - [ ] 跨进程压缩互斥：同一会话并发越线时只压一次（当前后写的 `CompactionState` 会覆盖先写的）。
 - [ ] 向量索引持久化与增量更新：当前 faiss 索引进程内、不持久化，进程重启后第一次 `/search` 重新 embed 全量商品；同时把文档向量与 query 向量拆成独立容量。
-- [ ] 目录索引端到端真跑：本机 Docker 未运行、无 MySQL，真实 `trademall /api/agent/products` 分页拉取与 MCP 工具层真实数据流尚未端到端验证。
 - [ ] 用户域工具真 key 评测：`query_my_orders` / `query_my_after_sales` 的真实上游调用未在真 key 下验证（当前真实 key 只跑过公开商品域 FixtureToolbox）。
-- [ ] 补充本地运行截图（当前仓库没有提交任何 png/jpg 截图）。
 
 ## 🙏 致谢
 
