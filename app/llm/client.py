@@ -345,9 +345,8 @@ class LlmClient:
                                 try:
                                     chunk = json.loads(data)
                                 except ValueError:
-                                    # 单个 chunk 解析失败不中断整条流：丢掉这一块继续。
-                                    # 半个 JSON 是上游偶发行为，为它把已经吐出去的内容作废不划算。
-                                    continue
+                                    # 跳过坏帧可能丢失正文或工具参数，不能把残缺结果当成功。
+                                    raise UpstreamError("上游模型流式响应包含无效 JSON") from None
                                 if not isinstance(chunk, dict):
                                     continue
                                 chunk_usage = self._chunk_usage(chunk)
@@ -368,6 +367,9 @@ class LlmClient:
                                     content_parts.append(delta)
                                     yielded = True
                                     yield LlmStreamChunk(text=delta)
+                            else:
+                                # EOF 不代表上游已发送完整结果，不能让下游落盘残缺回答。
+                                raise UpstreamError("上游模型流式响应未收到 [DONE] 就结束")
                             yield LlmStreamChunk(
                                 result=LlmResult(
                                     content="".join(content_parts),
@@ -377,7 +379,7 @@ class LlmClient:
                             )
                             return
             except UpstreamError:
-                # 非重试状态码，或已到最后一次尝试：原样抛出
+                # 协议错误、不可重试状态码或重试耗尽均原样抛出。
                 raise
             except httpx.TimeoutException as exc:
                 error = UpstreamError(

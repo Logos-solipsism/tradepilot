@@ -298,6 +298,35 @@ def test_stream_round_body_has_include_usage_and_accumulates_tool_arguments():
     assert seen[0]["tools"] == [{"type": "function"}]
 
 
+@pytest.mark.parametrize(
+    ("tail", "error"),
+    [
+        (b"", r"\[DONE\]"),
+        (b'data: {"choices":\n\ndata: [DONE]\n\n', "JSON"),
+    ],
+    ids=["missing-done", "malformed-json"],
+)
+def test_stream_round_rejects_incomplete_response(tail, error):
+    body = (
+        b'data: {"choices":[{"delta":{"content":"hi"}}]}\n\n'
+        b'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n'
+        b'data: {"choices":[],"usage":{"total_tokens":19}}\n\n' + tail
+    )
+    client = LlmClient(
+        _client_settings(),
+        transport=httpx.MockTransport(lambda _: httpx.Response(200, content=body)),
+    )
+    events = []
+
+    async def run():
+        async for event in client.stream_round([{"role": "user", "content": "hi"}]):
+            events.append(event)
+
+    with pytest.raises(UpstreamError, match=error):
+        asyncio.run(run())
+    assert events == [LlmStreamChunk(text="hi")]
+
+
 def test_stream_round_no_retry_after_delta():
     calls = 0
 

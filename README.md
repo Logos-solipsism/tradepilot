@@ -12,7 +12,7 @@
 
 <p align="center">
 
-![CI](https://github.com/Logos-solipsism/tradepilot/actions/workflows/ci.yml/badge.svg) ![Python](https://img.shields.io/badge/Python-3.12-3776AB?style=for-the-badge&logo=python&logoColor=white) ![FastAPI](https://img.shields.io/badge/FastAPI-0.162-009688?style=for-the-badge&logo=fastapi&logoColor=white) ![LangGraph](https://img.shields.io/badge/LangGraph-StateGraph-1C3C3C?style=for-the-badge) ![faiss](https://img.shields.io/badge/faiss-IndexFlatIP-00A1E0?style=for-the-badge) ![bge-m3](https://img.shields.io/badge/bge--m3-1024d-FF6F61?style=for-the-badge) ![pytest](https://img.shields.io/badge/pytest-483%20passed-0A9EDC?style=for-the-badge&logo=pytest&logoColor=white) ![License](https://img.shields.io/badge/license-MIT-green?style=for-the-badge)
+![CI](https://github.com/Logos-solipsism/tradepilot/actions/workflows/ci.yml/badge.svg) ![Python](https://img.shields.io/badge/Python-3.12-3776AB?style=for-the-badge&logo=python&logoColor=white) ![FastAPI](https://img.shields.io/badge/FastAPI-0.162-009688?style=for-the-badge&logo=fastapi&logoColor=white) ![LangGraph](https://img.shields.io/badge/LangGraph-StateGraph-1C3C3C?style=for-the-badge) ![faiss](https://img.shields.io/badge/faiss-IndexFlatIP-00A1E0?style=for-the-badge) ![bge-m3](https://img.shields.io/badge/bge--m3-1024d-FF6F61?style=for-the-badge) ![pytest](https://img.shields.io/badge/pytest-496%20passed-0A9EDC?style=for-the-badge&logo=pytest&logoColor=white) ![License](https://img.shields.io/badge/license-MIT-green?style=for-the-badge)
 
 </p>
 
@@ -148,7 +148,7 @@ Java 侧仓库：[Logos-solipsism/trademall](https://github.com/Logos-solipsism/
 | 会话 | 进程内存或 Redis（`SESSION_BACKEND=memory / redis`） |
 | MCP | 仅 stdio，JSON-RPC 2.0（`app/mcp/server.py`，协议版本 `2025-06-18`） |
 | 观测 | 自研 `perf_counter()` 分段计时（`app/observability/timing.py`）+ LLM / 工具包装器 `instrument.py`，零额外依赖 |
-| 测试 | pytest（`requirements-dev.txt`），全部离线（483 passed / 33 个 `test_*.py`） |
+| 测试 | pytest（`requirements-dev.txt`），全部离线（496 passed / 34 个 `test_*.py`） |
 | 许可 | MIT（`LICENSE`） |
 
 **依赖清单**：`requirements.txt` 为 `fastapi` / `uvicorn` / `pydantic` / `httpx` / `redis` / `numpy` / `faiss-cpu`；`requirements-dev.txt` 在其上追加 `pytest`。
@@ -228,7 +228,7 @@ $env:INTERNAL_SECRET="test-secret"
 .venv\Scripts\python.exe -m pytest -q
 ```
 
-**483 passed**（33 个 `test_*.py`），全部离线：LLM 用 stub（`httpx.MockTransport` 注入 / 自定义 fake client），商品目录用假 client 注入，不发真实网络请求，不需要 MySQL / Redis / 外部数据库 / 大模型或 embedding API Key。
+**496 passed**（34 个 `test_*.py`），全部离线：LLM 用 stub（`httpx.MockTransport` 注入 / 自定义 fake client），商品目录用假 client 注入，不发真实网络请求，不需要 MySQL / Redis / 外部数据库 / 大模型或 embedding API Key。
 
 ## 🔑 环境变量
 
@@ -240,7 +240,7 @@ $env:INTERNAL_SECRET="test-secret"
 | `LLM_BASE_URL` | 否 | `https://api.siliconflow.cn/v1` | OpenAI 兼容生成模型地址 |
 | `LLM_API_KEY` | 否 | 空 → fake 模式，仅本地开发占位 | 为空时不发网络请求，`/health` 报 `llm=fake` |
 | `LLM_MODEL` | 否 | `Qwen/Qwen2.5-7B-Instruct` | 生成模型名 |
-| `LLM_TIMEOUT_SECONDS` | 否 | `30` | 生成模型超时（秒） |
+| `LLM_TIMEOUT_SECONDS` | 否 | `30` | 生成模型超时（秒），必须是有限正数，启动时校验 |
 | `LLM_TEMPERATURE` | 否 | `0`（贪心解码；导购结果要能复盘） | 取值 0~2，越界在 `Settings` 构造期报错 |
 | `LLM_TOP_P` | 否 | `1.0`（不截断候选集） | 取值 0~1，越界在构造期报错 |
 | `LLM_MAX_ATTEMPTS` | 否 | `3` | 总尝试次数，1=不重试；可重试 = 429 / 5xx / 超时 / 连接错，其他 4xx 与解析失败不重试；指数退避 `backoff * 2**(attempt-1)` 上限 2s，`Retry-After` 整数秒也受 2s 上限；流式只在尚未吐 delta 前重试；必须 >= 1 |
@@ -256,7 +256,7 @@ $env:INTERNAL_SECRET="test-secret"
 | `EMBEDDING_API_KEY` | 否 | 空 → 确定性哈希向量降级 | 为空时不调真实 embedding，`is_fake=True` |
 | `EMBEDDING_MODEL` | 否 | `BAAI/bge-m3` | embedding 模型（1024 维） |
 | `EMBEDDING_DIMENSION` | 否 | `1024` | 向量维度，必须 >= 1；哈希降级也用同一维度 |
-| `EMBEDDING_TIMEOUT_SECONDS` | 否 | `30` | embedding 超时（秒） |
+| `EMBEDDING_TIMEOUT_SECONDS` | 否 | `30` | embedding 超时（秒），必须是有限正数，启动时校验 |
 
 ## 📁 项目结构
 
@@ -377,7 +377,7 @@ tradepilot/
 
 - `/chat` 走 `app/agent/loop.py`：`system` 提示词 + 历史 + 本轮问题 → 模型；模型要求调工具时，执行后把结果以 `role=tool` 回灌，最多 **3 轮**（一次 `/chat` 上界 1+3=4 次模型调用，成本可算）。用满轮次仍未收敛时，再发一次只收文字的收口请求，即使又给 `tool_calls` 也忽略——否则「上限」形同虚设。
 - 编排用 LangGraph `StateGraph`：三个节点 plan / act / finalize，条件边决定再问一轮还是收口；`recursion_limit` 按最坏路径换算为 `2 * max_rounds + 2`（最坏 `2 * max_rounds + 1` 个超步），单次 `/chat` 的模型调用次数有确定上界。模型调用只发生在 plan 和 finalize 里，调用上界 = `1 + max_rounds`。工具失败一律收敛为 `ok=false` 而不中断主流程。
-- **流式每一轮只调一次模型**：`stream_final_answer` 每一轮（含带工具调用的轮）只调一次 `llm.stream_round(messages, tools=TOOL_SPECS)`，请求体带 `stream: true` + `stream_options: {"include_usage": true}`；文本 delta 立即下发，`delta.tool_calls` 按 index 累积 id/name/arguments（id/name 可被拆成多片，arguments 逐片拼接），轮末若无 `tool_calls` 就结束，否则执行工具继续下一轮；用满 `max_rounds` 后的 finalize 轮忽略 `tool_calls`（模型调用上界仍是 1+max_rounds）。同一轮同时吐文本与 `tool_calls` 时，已吐文本作为 preamble 保留并原样回灌 assistant content。旧写法（先非流式 `complete` 拿最终答案再 `complete_stream` 重说一遍）已删除——它会让直答请求打两次模型。`complete_stream` 签名保留，只过滤 `stream_round` 的文本增量；fake 模式仍走 `complete_stream` 旧路径（usage 为 0）。
+- **流式每一轮只调一次模型**：`stream_final_answer` 每一轮（含带工具调用的轮）只调一次 `llm.stream_round(messages, tools=TOOL_SPECS)`，请求体带 `stream: true` + `stream_options: {"include_usage": true}`；文本 delta 立即下发，`delta.tool_calls` 按 index 累积 id/name/arguments（id/name 可被拆成多片，arguments 逐片拼接），轮末若无 `tool_calls` 就结束，否则执行工具继续下一轮；用满 `max_rounds` 后的 finalize 轮忽略 `tool_calls`（模型调用上界仍是 1+max_rounds）。同一轮同时吐文本与 `tool_calls` 时，已吐文本作为 preamble 保留并原样回灌 assistant content。旧写法（先非流式 `complete` 拿最终答案再 `complete_stream` 重说一遍）已删除——它会让直答请求打两次模型。`complete_stream` 签名保留，只过滤 `stream_round` 的文本增量；fake 模式仍走 `complete_stream` 旧路径（usage 为 0）。流式协议出现非法 JSON，或连接在 `data: [DONE]` 前结束时，直接抛上游错误，不落盘最终回答，也不发送 `done`。
 - **有界重试**（`app/llm/client.py`）：`LLM_MAX_ATTEMPTS` 默认 3（1=不重试）；可重试 = 429 / 5xx / 超时 / 连接错，其他 4xx 与解析失败不重试（解析在重试循环之外）；指数退避 `backoff * 2**(attempt-1)` 上限 2s，`Retry-After` 整数秒也受 2s 上限；流式只在尚未吐 delta 前重试（已吐内容不重放）。usage 在末尾独立 chunk（`choices` 常为空）里取最后一次出现的值。
 - 工具失败（上游超时 / 非 2xx / 结构不符 / 参数非法）一律收敛成中文 error JSON、`ok=false`，不向上抛异常；原因只进日志。单条工具结果超 2000 字会被截断，超出追加 `...(已截断)`。`search_products` 在工具层调用 `BM25Index.search_fused`（两路），不是线上 `/search` 的三路。
 - 用户域工具由每次请求新建的 `UserScopedToolbox` 绑定票据里的 `user_id`（共享底座不存用户态）；模型参数里出现 `user_id` 等未知字段会被严格字段白名单拒绝；上游订单接口是 Java 只读 `/api/agent/trade-orders` 与 `/api/agent/after-sales`，带 `X-Agent-Token`，字段对齐 Java 的 Agent VO；只能查本人记录，不能支付、取消或修改。

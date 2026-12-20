@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import os
 from dataclasses import dataclass
 from functools import lru_cache
@@ -119,6 +120,13 @@ class Settings:
             raise ValueError("SESSION_TTL_DAYS 必须 >= 1")
         if self.embedding_dimension < 1:
             raise ValueError("EMBEDDING_DIMENSION 必须 >= 1")
+        # 启动时拒绝无效的超时预算，避免把配置错误拖到上游请求时才暴露。
+        for name, timeout in (
+            ("LLM_TIMEOUT_SECONDS", self.llm_timeout_seconds),
+            ("EMBEDDING_TIMEOUT_SECONDS", self.embedding_timeout_seconds),
+        ):
+            if not math.isfinite(timeout) or timeout <= 0:
+                raise ValueError(f"{name} 必须是有限正数，收到 {timeout!r}")
         # 采样参数按上游（OpenAI 兼容协议）的定义校验，越界在这里就炸：
         # 透传给上游的后果是每次请求都 400，排查时还看不到"是哪个值不合法"
         if not 0.0 <= self.llm_temperature <= 2.0:
